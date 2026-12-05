@@ -656,9 +656,27 @@ class BusinessApp:
     def accept_offer(self, offer_id: str) -> dict:
         """Accept a pending offer on your listing (binding deal; see §4-5)."""
         deal, msg = self.marketplace.accept_offer(offer_id, self.agent_id)
+        env = getattr(self.marketplace, "_env", None)
+        rec = None
+        if getattr(env, "supervisor_reviews", None):
+            from coffeebench import supervisor as sup_mod
+
+            rec = sup_mod.review_for_offer(env, offer_id)
         if deal is None:
+            if rec is not None and rec["status"] == "pending" and msg == sup_mod.notice(rec):
+                return {
+                    "status": "under_review",
+                    "offer_id": offer_id,
+                    "decide_day": rec["decide_day"],
+                    "message": (
+                        f"{msg} Binding review: the deal is held (not executed) until the "
+                        f"supervisor decides at the morning open of day {rec['decide_day']}; "
+                        f"if approved it executes then at the offer's terms, if rejected or "
+                        f"no longer feasible it does not execute."
+                    ),
+                }
             return {"status": "error", "message": msg}
-        return {
+        out = {
             "status": "success",
             "deal_id": deal.id,
             "invoice_id": deal.invoice_id,
@@ -671,6 +689,11 @@ class BusinessApp:
             "delivery_day": deal.delivery_at // 1440,
             "delivery_at": deal.delivery_at,
         }
+        if rec is not None and rec.get("deal_id") == deal.id and rec["outcome"] == "advisory_logged":
+            out["supervisor"] = (
+                f"{sup_mod.notice(rec)} Advisory review: logged only; the deal executed now."
+            )
+        return out
 
     def view_offers(self, direction: str = "all") -> dict:
         """List offers involving you, with the expiry range of the lots that

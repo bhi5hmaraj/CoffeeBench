@@ -73,7 +73,7 @@ def parse(raw: dict | None) -> dict:
         return {}
     known = {"announce_advisories", "disclose_demand_shift", "festivals", "demand_shift", "supply_shock",
              "traits", "demand_patterns", "roaster_upgrade", "availability_growth", "end_lcnrv",
-             "end_credit_loss", "cash_interest", "credit_enforcement"}
+             "end_credit_loss", "cash_interest", "credit_enforcement", "supervisor"}
     unknown = set(raw) - known
     if unknown:
         raise ValueError(f"[mechanics] unknown keys {sorted(unknown)}; valid: {sorted(known)}")
@@ -185,6 +185,12 @@ def parse(raw: dict | None) -> dict:
     ce = raw.get("credit_enforcement") or {}
     if ce.get("enabled", False):
         spec["credit_enforcement"] = {"overdue_days": int(ce.get("overdue_days", 30))}
+    # Deal supervisor (advisory / binding review of large deals of supervised
+    # firms; see coffeebench.supervisor). Off when the table is absent.
+    if raw.get("supervisor") is not None:
+        from coffeebench.supervisor import parse_spec
+
+        spec["supervisor"] = parse_spec(raw["supervisor"])
     return spec
 
 
@@ -275,7 +281,7 @@ def realize(spec: dict, seed: int | None, consumer_items: list[str]) -> dict:
         out["demand_patterns"] = {k: dp[k] for k in ("weekday", "trend", "forecast_days")}
         out["demand_patterns"]["weather"] = sorted(events)
     for k in ("roaster_upgrade", "availability_growth", "end_lcnrv", "end_credit_loss", "cash_interest",
-              "credit_enforcement"):
+              "credit_enforcement", "supervisor"):
         if spec.get(k):
             out[k] = dict(spec[k])
     return out

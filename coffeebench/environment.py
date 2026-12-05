@@ -375,6 +375,9 @@ class Environment:
         self.festivals: list[tuple[int, int, float, str]] = list(FESTIVALS)
         self.mechanics: dict = {}
         self.mechanics_summary: dict | None = None
+        # Deal-supervisor review records (coffeebench.supervisor; plain
+        # dicts, empty unless `[mechanics.supervisor]` is configured).
+        self.supervisor_reviews: list[dict] = []
         # E1 short-shipment draws (own stream, seeded in main.build_run),
         # E4a built upgrades {aid: ready_day}, E4b in-stock streaks.
         self._trait_rng = random.Random("coffeebench-traits")
@@ -2387,6 +2390,10 @@ class Environment:
         deliveries_today = self._process_deliveries(day)
         if deliveries_today:
             self._emit("deliveries_processed", day=day, count=len(deliveries_today))
+        if self.mechanics.get("supervisor"):
+            from coffeebench.supervisor import decide_due
+
+            decide_due(self, day)
         self._enforce_overdue(day)
 
         # Schedule per-agent morning wakes — every live agent at the
