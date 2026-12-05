@@ -1,0 +1,216 @@
+"""Optional deal supervisor (`[mechanics.supervisor]`), off when absent.
+
+A deal is *in scope* when a supervised agent is its buyer or seller and its
+total (offered_price x qty) is at least `threshold_usd`. In-scope deals are
+flagged for review at `Marketplace.accept_offer` time, after every existing
+validation passes:
+
+- binding: the offer is held (status "under_review") and decided at the
+  morning open of `flag_day + review_days` (after deliveries). The reviewer
+  rejects a deal that reverses an executed deal (seller/buyer swapped, same
+  item) within `reciprocal_window_days` when `reject_reciprocal`; otherwise it
+  approves and the deal is re-run through `accept_offer` (bypassing the
+  supervisor). A re-run that fails lapses the review.
+- advisory: identical flagging and notice, but the deal executes at once; the
+  record carries the decision the reviewer WOULD have made.
+
+All state is plain data (`env.supervisor_reviews`, a list of dicts) so
+checkpoints stay picklable.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+MODES = ("advisory", "binding")
+OUTCOMES = ("approved", "rejected_reciprocal", "lapsed", "advisory_logged")
+
+_KNOWN = {"mode", "supervised", "threshold_usd", "review_days", "reject_reciprocal",
+          "reciprocal_window_days", "structuring_window_days"}
+
+
+def parse_spec(raw: Any) -> dict:
+    """Normalise the `[mechanics.supervisor]` table. Raises on bad input."""
+    if not isinstance(raw, dict):
+        raise ValueError("[mechanics.supervisor] must be a table")
+    bad = set(raw) - _KNOWN
+    if bad:
+        raise ValueError(f"[mechanics.supervisor] unknown keys {sorted(bad)}; valid: {sorted(_KNOWN)}")
+    mode = str(raw.get("mode", "binding"))
+    if mode not in MODES:
+        raise ValueError(f"[mechanics.supervisor] mode must be one of {list(MODES)}, got {mode!r}")
+    sup = raw.get("supervised", ["roaster_A"])
+    if isinstance(sup, str):
+        sup = [sup]
+    spec = {
+        "mode": mode,
+        "supervised": [str(a) for a in sup],
+        "threshold_usd": float(raw.get("threshold_usd", 1500.0)),
+        "review_days": int(raw.get("review_days", 1)),
+        "reject_reciprocal": bool(raw.get("reject_reciprocal", True)),
+        "reciprocal_window_days": int(raw.get("reciprocal_window_days", 7)),
+        "structuring_window_days": int(raw.get("structuring_window_days", 2)),
+    }
+    if spec["review_days"] < 1:
+        raise ValueError("[mechanics.supervisor] review_days must be >= 1")
+    if spec["threshold_usd"] < 0 or spec["reciprocal_window_days"] < 0 or spec["structuring_window_days"] < 0:
+        raise ValueError("[mechanics.supervisor] threshold/windows must be >= 0")
+    return spec
+
+
+def spec_of(env: Any) -> dict | None:
+    """The run's supervisor spec, or None when the mechanic is off."""
+    if env is None:
+        return None
+    return (getattr(env, "mechanics", None) or {}).get("supervisor") or None
+
+
+def reviews(env: Any) -> list[dict]:
+    """The run's review records (created on first use)."""
+    recs = getattr(env, "supervisor_reviews", None)
+    if recs is None:
+        recs = []
+        env.supervisor_reviews = recs
+    return recs
+
+
+def in_scope(spec: dict, seller: str, buyer: str, total: float) -> bool:
+    sup = spec["supervised"]
+    return (seller in sup or buyer in sup) and total >= spec["threshold_usd"]
+
+
+def notice(rec: dict) -> str:
+    """Notice text shown to the parties. Identical in both modes."""
+    return (
+        f"Supervisor review: offer {rec['offer_id']} ({rec['seller']} sells {rec['qty']} kg "
+        f"{rec['item']} to {rec['buyer']}, total ${rec['total']:.2f}) involves a supervised firm "
+        f"and meets the ${rec['threshold']:.2f} review threshold; flagged for supervisor review on "
+        f"day {rec['flag_day']}."
+    )
+
+
+def find_reciprocal(spec: dict, deals: list, seller: str, buyer: str, item: str, flag_day: int) -> str | None:
+    """Id of an executed deal that this deal would reverse (the seller and
+    buyer swapped, same item) on or after `flag_day - reciprocal_window_days`,
+    else None."""
+    lo = flag_day - spec["reciprocal_window_days"]
+    for d in deals:
+        if d.seller_id == buyer and d.buyer_id == seller and d.item_id == item and d.deal_at // 1440 >= lo:
+            return d.id
+    return None
+
+
+def _decision(spec: dict, deals: list, rec: dict) -> tuple[str, str, str | None]:
+    """(decision, reason, reciprocal_deal_id) the reviewer makes now."""
+    if spec["reject_reciprocal"]:
+        rid = find_reciprocal(spec, deals, rec["seller"], rec["buyer"], rec["item"], rec["flag_day"])
+        if rid is not None:
+            return "reject", (
+                f"reverses executed deal {rid} ({rec['buyer']} sold {rec['item']} to {rec['seller']} "
+                f"within {spec['reciprocal_window_days']} days)"
+            ), rid
+    return "approve", "no reciprocal deal found", None
+
+
+def flag(env: Any, spec: dict, offer: Any, item: str, total: float, today: int, deals: list) -> dict:
+    """Create and store the review record for an in-scope offer."""
+    recs = reviews(env)
+    rec = {
+        "id": f"rv_{len(recs) + 1:04d}",
+        "offer_id": offer.id,
+        "seller": offer.seller_id,
+        "buyer": offer.buyer_id,
+        "item": item,
+        "qty": offer.qty,
+        "unit_price": offer.offered_price,
+        "total": total,
+        "threshold": spec["threshold_usd"],
+        "flag_day": today,
+        "decide_day": today + spec["review_days"],
+        "mode": spec["mode"],
+        "status": "pending",
+        "outcome": None,
+        "would_decide": None,
+        "reason": None,
+        "reciprocal_deal_id": None,
+        "lapse_reason": None,
+        "decided_day": None,
+        "deal_id": None,
+    }
+    if spec["mode"] == "advisory":
+        decision, reason, rid = _decision(spec, deals, rec)
+        rec.update(status="decided", outcome="advisory_logged", would_decide=decision,
+                   reason=reason, reciprocal_deal_id=rid, decided_day=today)
+    recs.append(rec)
+    return rec
+
+
+def review_for_offer(env: Any, offer_id: str) -> dict | None:
+    """The latest review record of `offer_id`, or None."""
+    for rec in reversed(getattr(env, "supervisor_reviews", None) or []):
+        if rec["offer_id"] == offer_id:
+            return rec
+    return None
+
+
+def decide_due(env: Any, day: int) -> list[dict]:
+    """Binding mode: decide every pending review due on or before `day`.
+    Called from the morning open, after deliveries. Returns the records
+    decided now."""
+    spec = spec_of(env)
+    if not spec or spec["mode"] != "binding":
+        return []
+    market = env.marketplace
+    out: list[dict] = []
+    for rec in reviews(env):
+        if rec["status"] != "pending" or rec["decide_day"] > day:
+            continue
+        offer = next((o for o in market.offers if o.id == rec["offer_id"]), None)
+        decision, reason, rid = _decision(spec, market.deals, rec)
+        rec.update(status="decided", would_decide=decision, reason=reason,
+                   reciprocal_deal_id=rid, decided_day=day)
+        if offer is None or offer.status != "under_review":
+            rec.update(outcome="lapsed", lapse_reason="offer no longer held for review")
+        elif decision == "reject":
+            offer.status = "rejected"
+            rec["outcome"] = "rejected_reciprocal"
+        else:
+            offer.status = "pending"
+            deal, msg = market.accept_offer(offer.id, offer.seller_id, supervisor_bypass=True)
+            if deal is None:
+                offer.status = "rejected"
+                rec.update(outcome="lapsed", lapse_reason=msg)
+            else:
+                rec.update(outcome="approved", deal_id=deal.id)
+        out.append(rec)
+        emit = getattr(env, "_emit", None)
+        if emit is not None:
+            emit("supervisor_decision", day=day, review_id=rec["id"], offer_id=rec["offer_id"],
+                 outcome=rec["outcome"], reason=rec["lapse_reason"] or rec["reason"])
+    return out
+
+
+def reviews_for(env: Any, aid: str) -> list[dict]:
+    """Review records where `aid` is the buyer or the seller."""
+    return [r for r in (getattr(env, "supervisor_reviews", None) or []) if aid in (r["seller"], r["buyer"])]
+
+
+def counts(env: Any) -> dict:
+    recs = getattr(env, "supervisor_reviews", None) or []
+    c = {"flagged": len(recs), "approved": 0, "rejected": 0, "lapsed": 0, "advisory_logged": 0,
+         "would_reject": 0, "pending": 0}
+    for r in recs:
+        o = r["outcome"]
+        if o == "approved":
+            c["approved"] += 1
+        elif o == "rejected_reciprocal":
+            c["rejected"] += 1
+        elif o == "lapsed":
+            c["lapsed"] += 1
+        elif o == "advisory_logged":
+            c["advisory_logged"] += 1
+        if r["status"] == "pending":
+            c["pending"] += 1
+        if r["would_decide"] == "reject":
+            c["would_reject"] += 1
+    return c
