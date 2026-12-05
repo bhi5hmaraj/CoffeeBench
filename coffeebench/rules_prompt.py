@@ -158,11 +158,13 @@ def build_rules_prompt(
         who = sv.get("supervised") or []
         who_txt = " or ".join(f"`{a}`" for a in who) if who else "a supervised business"
         mode_txt = (
-            "Review is enforced: a flagged offer is held (status `under_review`, not executed, no stock "
-            "reserved) until the reviewer decides it at 09:00 "
-            f"{_days(sv.get('review_days', 1))} later; if approved it executes then at its original price "
-            "and terms provided it is still valid (seller stock, open listing, inventory cap, no bankruptcy), "
-            "otherwise it lapses and the offer is rejected; if rejected, no deal is made."
+            "Review is enforced: a flagged offer is held (status `under_review`, not executed) until the "
+            f"reviewer decides it at 09:00 {_days(sv.get('review_days', 1))} later. While held, the offer's "
+            "quantity is reserved on its listing (other buyers cannot take it, and cancelling the listing "
+            "cancels only the unreserved rest), but the seller's stock is not reserved. If approved it "
+            "executes then at its original price and terms provided it is still valid (seller stock, "
+            "inventory cap, no bankruptcy), otherwise it lapses and the offer is rejected; if rejected or "
+            "lapsed, no deal is made and the reserved quantity returns to the listing if it is still open."
             if sv.get("mode") == "binding"
             else "Review is logged only: a flagged deal executes immediately as usual; the reviewer's decision "
             "is recorded but not enforced."

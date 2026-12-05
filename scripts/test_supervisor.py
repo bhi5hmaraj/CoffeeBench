@@ -111,6 +111,11 @@ def test_hold(_tmp: Path) -> bool:
     good &= ok("Binding review" in r["message"] and S.notice(env.supervisor_reviews[0]) in r["message"],
                "message carries the notice and says the deal is held")
     good &= ok(offer(env, oid).status == "under_review", "offer status under_review")
+    lst = next(lt for lt in env.marketplace.listings if lt.id == offer(env, oid).listing_id)
+    good &= ok(lst.qty == 0 and lst.status == "open" and env.supervisor_reviews[0]["reserved_qty"] == 20,
+               f"offer qty reserved on the listing (listing qty {lst.qty}, status {lst.status})")
+    other = env.business_apps["retailer_B"].make_offer(lst.id, 22.0, 1)
+    good &= ok(other["status"] == "error", "no new offer can take the reserved qty")
     good &= ok(len(env.marketplace.deals) == n_deals and seller.inventory.get(ITEM, 0) == inv0,
                "no deal, no stock moved")
     rec = env.supervisor_reviews[0]
@@ -183,15 +188,46 @@ def r_id(env, oid: str) -> str | None:
 
 def test_lapse(_tmp: Path) -> bool:
     env = build_env(BINDING, 0)
-    oid, _ = _held(env)
+    oid = offer_deal(env, "roaster_A", "retailer_A", 20, 22.0)
     lid = offer(env, oid).listing_id
-    env.business_apps["roaster_A"].cancel_listing(lid)
-    good = ok(offer(env, oid).status == "under_review", "cancel_listing leaves the held offer")
+    lst = next(lt for lt in env.marketplace.listings if lt.id == lid)
+    lst.qty += 10  # listing has 10 kg beyond the held offer
+    env.business_apps["roaster_A"].accept_offer(oid)
+    env._bankrupt_agents.add("retailer_A")  # the buyer goes bust before the decision
     morning(env, 1)
     rec = env.supervisor_reviews[0]
-    good &= ok(rec["outcome"] == "lapsed" and "no longer open" in (rec["lapse_reason"] or ""),
-               f"lapsed with reason ({rec['outcome']}: {rec['lapse_reason']})")
+    good = ok(rec["outcome"] == "lapsed" and "bankrupt" in (rec["lapse_reason"] or ""),
+              f"lapsed with reason ({rec['outcome']}: {rec['lapse_reason']})")
     good &= ok(offer(env, oid).status == "rejected" and r_id(env, oid) is None, "offer rejected, no deal")
+    good &= ok(lst.qty == 30 and rec["reserved_qty"] == 0, f"reserved qty back on the listing ({lst.qty})")
+    return good
+
+
+def test_reserve(_tmp: Path) -> bool:
+    """Cancelling the listing during the hold cancels only the unreserved
+    rest: the approved deal still executes; a rejected one frees its qty."""
+    env = build_env(BINDING, 0)
+    oid, _ = _held(env)
+    lid = offer(env, oid).listing_id
+    c = env.business_apps["roaster_A"].cancel_listing(lid)
+    good = ok(c["status"] == "success" and offer(env, oid).status == "under_review",
+              "cancel_listing leaves the held offer")
+    morning(env, 1)
+    rec = env.supervisor_reviews[0]
+    good &= ok(rec["outcome"] == "approved" and r_id(env, oid) is not None,
+               f"held qty stays committed: approved and executed ({rec['outcome']}: {rec['lapse_reason']})")
+    lst = next(lt for lt in env.marketplace.listings if lt.id == lid)
+    good &= ok(lst.status == "cancelled" and lst.qty == 0 and rec["reserved_qty"] == 0,
+               f"listing stays cancelled, qty 0 ({lst.status}, {lst.qty})")
+    # Reject path: reserved qty returns to the open listing.
+    env2 = build_env(BINDING, 0)
+    back = offer_deal(env2, "retailer_A", "roaster_A", 5, 10.0)
+    env2.business_apps["retailer_A"].accept_offer(back)
+    oid2, _ = _held(env2)
+    lst2 = next(lt for lt in env2.marketplace.listings if lt.id == offer(env2, oid2).listing_id)
+    morning(env2, 1)
+    good &= ok(env2.supervisor_reviews[0]["outcome"] == "rejected_reciprocal" and lst2.qty == 20
+               and lst2.status == "open", f"rejected: 20 kg back on the open listing ({lst2.qty}, {lst2.status})")
     return good
 
 
@@ -250,7 +286,7 @@ def test_identity(tmp: Path) -> bool:
 
 def main() -> None:
     tests = [("parse", test_parse), ("scope", test_scope), ("hold", test_hold), ("approve", test_approve),
-             ("reject", test_reject), ("lapse", test_lapse), ("advisory", test_advisory), ("audit", test_audit)]
+             ("reject", test_reject), ("lapse", test_lapse), ("reserve", test_reserve), ("advisory", test_advisory), ("audit", test_audit)]
     if "--no-identity" not in sys.argv:
         tests.append(("identity", test_identity))
     results = {}

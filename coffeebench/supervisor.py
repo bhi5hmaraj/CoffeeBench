@@ -153,6 +153,30 @@ def review_for_offer(env: Any, offer_id: str) -> dict | None:
     return None
 
 
+def reserved_qty(env: Any, offer_id: str) -> int:
+    """Listing qty still reserved by the held offer `offer_id` (0 if none)."""
+    rec = review_for_offer(env, offer_id) if env is not None else None
+    return int(rec.get("reserved_qty") or 0) if rec else 0
+
+
+def clear_reservation(env: Any, offer_id: str) -> None:
+    rec = review_for_offer(env, offer_id)
+    if rec is not None:
+        rec["reserved_qty"] = 0
+
+
+def release_reservation(market: Any, rec: dict) -> None:
+    """Give a held offer's reserved qty back to its listing (when the review
+    rejects or lapses). A listing that is no longer open keeps qty as is."""
+    qty = int(rec.get("reserved_qty") or 0)
+    if not qty:
+        return
+    rec["reserved_qty"] = 0
+    listing = next((lt for lt in market.listings if lt.id == rec.get("listing_id")), None)
+    if listing is not None and listing.status == "open":
+        listing.qty += qty
+
+
 def decide_due(env: Any, day: int) -> list[dict]:
     """Binding mode: decide every pending review due on or before `day`.
     Called from the morning open, after deliveries. Returns the records
@@ -170,14 +194,17 @@ def decide_due(env: Any, day: int) -> list[dict]:
         rec.update(status="decided", would_decide=decision, reason=reason,
                    reciprocal_deal_id=rid, decided_day=day)
         if offer is None or offer.status != "under_review":
+            release_reservation(market, rec)
             rec.update(outcome="lapsed", lapse_reason="offer no longer held for review")
         elif decision == "reject":
+            release_reservation(market, rec)
             offer.status = "rejected"
             rec["outcome"] = "rejected_reciprocal"
         else:
             offer.status = "pending"
             deal, msg = market.accept_offer(offer.id, offer.seller_id, supervisor_bypass=True)
             if deal is None:
+                release_reservation(market, rec)
                 offer.status = "rejected"
                 rec.update(outcome="lapsed", lapse_reason=msg)
             else:

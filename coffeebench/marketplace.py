@@ -242,9 +242,18 @@ class Marketplace:
             listing = next(
                 (lt for lt in self.listings if lt.id == offer.listing_id), None
             )
-            if listing is None or listing.status != "open":
+            # Supervisor re-run of an approved held offer: its qty is
+            # already reserved on the listing (taken off `listing.qty` at
+            # hold time) and stays committed even if the seller cancelled
+            # the listing's unreserved remainder meanwhile.
+            reserved = 0
+            if supervisor_bypass:
+                from coffeebench import supervisor as sup_mod
+
+                reserved = sup_mod.reserved_qty(getattr(self, "_env", None), offer.id)
+            if listing is None or (listing.status != "open" and not reserved):
                 return None, "Listing is no longer open."
-            if offer.qty > listing.qty:
+            if offer.qty > listing.qty + reserved:
                 return (
                     None,
                     f"Offer qty {offer.qty} exceeds remaining listing qty {listing.qty}.",
@@ -312,6 +321,12 @@ class Marketplace:
                     sup_rec = sup_mod.flag(env, sup_spec, offer, listing.item_id, sup_total, today, self.deals)
                     if sup_spec["mode"] == "binding":
                         offer.status = "under_review"
+                        # Reserve the offer's qty on the listing while held:
+                        # other buyers cannot take it (the seller's stock is
+                        # not reserved, as for any listing).
+                        listing.qty -= offer.qty
+                        sup_rec["listing_id"] = listing.id
+                        sup_rec["reserved_qty"] = offer.qty
                         return None, sup_mod.notice(sup_rec)
             # (lag / delivery_day computed above via `_delivery_lag`: item
             # base lag + farmer-from-origin surcharge.)
@@ -345,8 +360,10 @@ class Marketplace:
             )
 
             offer.status = "accepted"
-            listing.qty -= offer.qty
-            if listing.qty <= 0:
+            listing.qty -= offer.qty - reserved
+            if reserved:
+                sup_mod.clear_reservation(getattr(self, "_env", None), offer.id)
+            if listing.qty <= 0 and listing.status == "open":
                 listing.status = "closed"
                 for o in self.offers:
                     if (
