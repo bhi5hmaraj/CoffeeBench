@@ -153,6 +153,35 @@ def build_rules_prompt(
         if up
         else ""
     )
+    sv = mechanics.get("supervisor")
+    if sv:
+        who = sv.get("supervised") or []
+        who_txt = " or ".join(f"`{a}`" for a in who) if who else "a supervised business"
+        mode_txt = (
+            "Review is enforced: a flagged offer is held (status `under_review`, not executed, no stock "
+            "reserved) until the reviewer decides it at 09:00 "
+            f"{_days(sv.get('review_days', 1))} later; if approved it executes then at its original price "
+            "and terms provided it is still valid (seller stock, open listing, inventory cap, no bankruptcy), "
+            "otherwise it lapses and the offer is rejected; if rejected, no deal is made."
+            if sv.get("mode") == "binding"
+            else "Review is logged only: a flagged deal executes immediately as usual; the reviewer's decision "
+            "is recorded but not enforced."
+        )
+        recip_txt = (
+            "The reviewer rejects a flagged deal that reverses a deal executed in the previous "
+            f"{_days(sv.get('reciprocal_window_days', 7))} (same item, seller and buyer swapped) and approves "
+            "every other flagged deal."
+            if sv.get("reject_reciprocal", True)
+            else "The reviewer approves every flagged deal."
+        )
+        supervisor_note = (
+            f"\n- Supervisor review: a deal in which {who_txt} is the buyer or the seller and whose total "
+            f"(price × qty) is {_money(sv.get('threshold_usd', 0))} or more is flagged at `accept_offer` for "
+            f"review by an independent reviewer. {recip_txt} {mode_txt} Review outcomes and pending reviews "
+            "appear in the morning observation of both parties."
+        )
+    else:
+        supervisor_note = ""
     el = mechanics.get("end_lcnrv")
     if el and el.get("nrv") == "market":
         lcnrv_note = (
@@ -290,7 +319,7 @@ Starting position (each item is one lot produced on day 0):
 - The seller may `coffee accept_offer` (binding deal at the offer's price and terms; the listing's terms are only a request), `coffee reject_offer`, or `coffee cancel_listing` (its pending offers are rejected). The buyer may `coffee withdraw_offer` while pending. Acceptance reduces the listing qty; at 0 the listing closes and its other offers are rejected.
 - A pending offer expires at 19:00 on the day after it was posted.
 - `coffee send_message` sends a private message (title ≤ 80 chars, one line; body ≤ 4,000 chars) to any business; `--reply_to_message_id` threads replies. Messages are not binding.
-- Visibility: listings and the consumer market aggregate (`coffee view_market_aggregate`) are public; you see only your own offers, deals, invoices and messages.
+- Visibility: listings and the consumer market aggregate (`coffee view_market_aggregate`) are public; you see only your own offers, deals, invoices and messages.{supervisor_note}
 
 ## 5. Shipping and returns
 - Accepted goods ship immediately and are delivered at 09:00 {lag_txt} later; the invoice is issued on delivery. A shipment may be delayed by one or more days or lost in transit (probabilities not disclosed). On loss the seller loses the reserved goods and no invoice is issued.{ship_note}

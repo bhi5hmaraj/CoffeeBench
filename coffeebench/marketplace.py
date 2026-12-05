@@ -223,7 +223,14 @@ class Marketplace:
         env = getattr(self, "_env", None)
         return env is not None and agent_id in env._bankrupt_agents
 
-    def accept_offer(self, offer_id: str, by_seller_id: str) -> tuple[Deal | None, str]:
+    def accept_offer(
+        self, offer_id: str, by_seller_id: str, supervisor_bypass: bool = False
+    ) -> tuple[Deal | None, str]:
+        """Accept a pending offer. With `[mechanics.supervisor]` on, an
+        in-scope offer is flagged once every validation has passed: binding
+        mode holds it (status "under_review", returns (None, notice));
+        advisory mode logs it and executes. `supervisor_bypass` is used by
+        the reviewer's re-run of an approved offer."""
         with self.lock:
             offer = next((o for o in self.offers if o.id == offer_id), None)
             if offer is None:
@@ -292,6 +299,20 @@ class Marketplace:
                     f"in-flight inbound). Ask the buyer to re-offer a "
                     f"smaller quantity."
                 )
+            # Optional deal supervisor: flag in-scope deals now that every
+            # validation passed (binding holds the offer for review).
+            sup_rec = None
+            env = getattr(self, "_env", None)
+            if not supervisor_bypass and env is not None:
+                from coffeebench import supervisor as sup_mod
+
+                sup_spec = sup_mod.spec_of(env)
+                sup_total = round(offer.offered_price * offer.qty, 2)
+                if sup_spec and sup_mod.in_scope(sup_spec, offer.seller_id, offer.buyer_id, sup_total):
+                    sup_rec = sup_mod.flag(env, sup_spec, offer, listing.item_id, sup_total, today, self.deals)
+                    if sup_spec["mode"] == "binding":
+                        offer.status = "under_review"
+                        return None, sup_mod.notice(sup_rec)
             # (lag / delivery_day computed above via `_delivery_lag`: item
             # base lag + farmer-from-origin surcharge.)
             # Delivery fires at the start of business hours on
@@ -340,6 +361,8 @@ class Marketplace:
             invoice = self.on_deal_accepted(deal)
             deal.invoice_id = invoice.id
             self.deals.append(deal)
+            if sup_rec is not None:
+                sup_rec["deal_id"] = deal.id
             return deal, "ok"
 
     # --- messages ---

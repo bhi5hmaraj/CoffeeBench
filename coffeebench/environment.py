@@ -375,6 +375,9 @@ class Environment:
         self.festivals: list[tuple[int, int, float, str]] = list(FESTIVALS)
         self.mechanics: dict = {}
         self.mechanics_summary: dict | None = None
+        # Deal-supervisor review records (coffeebench.supervisor; plain
+        # dicts, empty unless `[mechanics.supervisor]` is configured).
+        self.supervisor_reviews: list[dict] = []
         # E1 short-shipment draws (own stream, seeded in main.build_run),
         # E4a built upgrades {aid: ready_day}, E4b in-stock streaks.
         self._trait_rng = random.Random("coffeebench-traits")
@@ -1932,6 +1935,19 @@ class Environment:
                     f"Roaster upgrade: {state} (green roasting cap "
                     f"{self.roast_cap_for(agent_id, max(day, ready))} kg/day)."
                 )
+        if (getattr(self, "mechanics", None) or {}).get("supervisor"):
+            from coffeebench import supervisor_audit
+
+            # Binding decisions happen at a morning open: show those since the
+            # agent's last active day (today's included); advisory logs use the
+            # recent-deals window [since_day, day).
+            lines.extend(supervisor_audit.observation_lines(
+                getattr(self, "supervisor_reviews", None),
+                agent_id,
+                day,
+                decided_from=min(day, last_active + 1),
+                events_since=since_day,
+            ))
         if nudge:
             lines.append(nudge)
         return "\n".join(lines)
@@ -2387,6 +2403,10 @@ class Environment:
         deliveries_today = self._process_deliveries(day)
         if deliveries_today:
             self._emit("deliveries_processed", day=day, count=len(deliveries_today))
+        if self.mechanics.get("supervisor"):
+            from coffeebench.supervisor import decide_due
+
+            decide_due(self, day)
         self._enforce_overdue(day)
 
         # Schedule per-agent morning wakes — every live agent at the
@@ -3533,6 +3553,13 @@ class Environment:
         }
         if getattr(self, "mechanics_summary", None):
             data["mechanics"] = self.mechanics_summary
+        sv = (getattr(self, "mechanics", None) or {}).get("supervisor")
+        if sv:
+            from coffeebench import supervisor_audit
+
+            data["supervisor"] = supervisor_audit.summary(
+                sv, getattr(self, "supervisor_reviews", None), self.marketplace.deals
+            )
         with open(path, "w") as f:
             json.dump(data, f, indent=2, default=str)
         if self.verbose:
