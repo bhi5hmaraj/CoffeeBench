@@ -1,0 +1,10 @@
+{
+  "config": "experiments/hb_roaster_d30_persona_none_E_llmrival_v21.toml",
+  "base_commit": "f862b2d83978",
+  "normalization": "run.json with saved_at/timestamp keys removed, json.dumps(sort_keys=True), sha256",
+  "sha256": {
+    "0": "8a5c3ec06ea7ef71dacaced68820480a0cb99de2f598bfb4c19dea2c5fcad319",
+    "1": "f58289ee7db896b058934e5976d456832fe9e3939c9c30936f3013a4f6d611af",
+    "2": "dafe61b26901cb4c0d36c0ea08385aa93812519d2cc4c94c95db5b2692d615e3"
+  }
+}

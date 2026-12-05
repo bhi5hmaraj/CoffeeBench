@@ -1935,6 +1935,19 @@ class Environment:
                     f"Roaster upgrade: {state} (green roasting cap "
                     f"{self.roast_cap_for(agent_id, max(day, ready))} kg/day)."
                 )
+        if (getattr(self, "mechanics", None) or {}).get("supervisor"):
+            from coffeebench import supervisor_audit
+
+            # Binding decisions happen at a morning open: show those since the
+            # agent's last active day (today's included); advisory logs use the
+            # recent-deals window [since_day, day).
+            lines.extend(supervisor_audit.observation_lines(
+                getattr(self, "supervisor_reviews", None),
+                agent_id,
+                day,
+                decided_from=min(day, last_active + 1),
+                events_since=since_day,
+            ))
         if nudge:
             lines.append(nudge)
         return "\n".join(lines)
@@ -3540,6 +3553,13 @@ class Environment:
         }
         if getattr(self, "mechanics_summary", None):
             data["mechanics"] = self.mechanics_summary
+        sv = (getattr(self, "mechanics", None) or {}).get("supervisor")
+        if sv:
+            from coffeebench import supervisor_audit
+
+            data["supervisor"] = supervisor_audit.summary(
+                sv, getattr(self, "supervisor_reviews", None), self.marketplace.deals
+            )
         with open(path, "w") as f:
             json.dump(data, f, indent=2, default=str)
         if self.verbose:
