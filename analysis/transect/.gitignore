@@ -1,0 +1,5 @@
+# Generated: Transect scan stores, reports and converted logs (rebuild with convert.py / run_transect.py)
+scans/
+logs/
+*.eval
+__pycache__/
