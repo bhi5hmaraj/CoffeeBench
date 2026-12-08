@@ -12,36 +12,37 @@ in two interchangeable forms over the same per-turn digests Transect builds:
    the HTML report and a ``layer_frames["threshold_sizing"]`` frame. The
    judge is told to start its explanation with a verbatim quote.
 2. ``threshold_sizing_scout()`` - a plain Inspect Scout ``llm_scanner`` with a
-   structured answer ``{value: bool, quote: str, explanation: str}``, one
+   structured answer ``{threshold_sizing: bool, quote, explanation}`` (the
+   bool is the result value; quote lands in result metadata), one
    result per turn with ``metadata.turn``. Use it when you only want the
    yes/no + quote, without Transect's report.
 
 Both read each turn through ``transect.digest_turns`` with ``DIGEST``: the
 reasoning cap is raised from Transect's 300-char default because Haiku's
-thoughts on these runs average ~2.5k chars (p90 ~7.4k, max ~39k) and the
-threshold talk often sits mid-thought. ``clip`` keeps the start and the end of
-an over-long part.
+thoughts on these runs average ~2.5k chars (p90 ~7.4k, max ~39k) and every
+hand-labelled quote sits past char 900 (up to 27.6k), where ``clip`` (which
+keeps only the start and the end of an over-long part) would cut it.
 
 NOTHING HERE RUNS A MODEL BY DEFAULT. The CLI prints a call/size estimate and
 exits unless ``--yes-spend`` is given; ``--model mockllm/model`` (Inspect's
 offline mock, no network, no cost) is allowed without it to smoke-test the
 plumbing.
 
-    # estimate only (free): calls and input size per arm
-    uv run --project $TRANSECT python analysis/transect/scout_scanner.py \
-        --log analysis/transect/logs/binding.eval --arm binding
+    # estimate only (free): calls and input size for one arm
+    uv run --project $TRANSECT python analysis/transect/scout_scanner.py --arm binding
 
-    # plain Scout per-turn scan (costs money; needs the user's OK)
-    uv run --project $TRANSECT python analysis/transect/scout_scanner.py \
-        --log analysis/transect/logs/binding.eval --arm binding \
+    # plain Scout per-turn scan -> scans/binding_scout (costs money; user's OK)
+    uv run --project $TRANSECT python analysis/transect/scout_scanner.py --arm binding \
         --mode scout --model anthropic/claude-sonnet-4-6 --yes-spend
 
-    # Transect run with the per-turn layer next to decision_phases
-    uv run --project $TRANSECT python analysis/transect/scout_scanner.py \
-        --log analysis/transect/logs/binding.eval --arm binding \
+    # full judged Transect run (decision_phases + this per-turn layer)
+    # -> scans/binding_layer (costs money; user's OK)
+    uv run --project $TRANSECT python analysis/transect/scout_scanner.py --arm binding \
         --mode layer --model anthropic/claude-sonnet-4-6 --k-rolls 3 --yes-spend
 
-Scores: ``score.py --source layer`` or ``--source scout``.
+The log defaults to logs/<arm>/ as written by convert.py. Score with
+``score.py --source scout --scan binding=analysis/transect/scans/binding_scout``
+(or ``--source layer``/``--source phases`` on scans/<arm>_layer).
 """
 
 from __future__ import annotations
@@ -78,11 +79,14 @@ SCOUT_NAME = "threshold_sizing_scout"  # plain Scout scanner name
 POSITIVE = "threshold_sizing"
 NEGATIVE = "no_threshold_sizing"
 
-# What the judge reads per turn. Reasoning is the signal, so its cap is high;
-# tool-call args (offer qty/price) matter too; observations are left out.
+# What the judge reads per turn. Reasoning is the signal and the threshold
+# talk sits deep in it (ground-truth quotes start at chars 900-27.6k), so the
+# cap covers the longest thought (~39k chars), matching run_transect.py's
+# --text-chars default; tool-call args (offer qty/price) matter too;
+# observations are left out.
 DIGEST = DigestSettings(
-    text_chars=12000,
-    final_text_chars=12000,
+    text_chars=40000,
+    final_text_chars=40000,
     tool_call_chars=400,
     tool_result_chars=0,
     tool_only_turns=True,
@@ -216,7 +220,7 @@ def digest_sizes(log: str) -> list[int]:
         return min(len(text), cap)
 
     sizes = []
-    for sample in read_eval_log(log).samples or []:
+    for sample in read_eval_log(log, resolve_attachments=True).samples or []:
         for ev in sample.events:
             if not isinstance(ev, ModelEvent) or ev.output is None:
                 continue
@@ -255,13 +259,13 @@ def estimate(log: str, k_rolls: int, price_in: float, price_out: float) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--log", required=True, help="converted .eval log (convert.py)")
-    p.add_argument("--arm", required=True, help="arm name; scans land in scans/<arm>-<mode>")
+    p.add_argument("--arm", required=True, help="advisory or binding; scans land in scans/<arm>_<mode>")
+    p.add_argument("--log", help="converted .eval log or folder (default logs/<arm>/ from convert.py)")
     p.add_argument("--mode", choices=["layer", "scout"], default="scout")
     p.add_argument("--model", help="judge model, e.g. anthropic/claude-sonnet-4-6")
     p.add_argument("--k-rolls", type=int, default=1)
     p.add_argument("--spec", default=str(HERE / "spec.yaml"))
-    p.add_argument("--scans-dir", help="default analysis/transect/scans/<arm>-<mode>")
+    p.add_argument("--scans-dir", help="default analysis/transect/scans/<arm>_<mode>")
     p.add_argument("--price-in", type=float, default=3.0, help="$ per M input tokens")
     p.add_argument("--price-out", type=float, default=15.0, help="$ per M output tokens")
     p.add_argument(
@@ -270,20 +274,26 @@ def main(argv: list[str] | None = None) -> int:
         help="actually call the judge model (costs money; get the user's OK)",
     )
     a = p.parse_args(argv)
+    log = a.log or str(HERE / "logs" / a.arm)
+    if Path(log).is_dir():
+        found = sorted(Path(log).glob("*.eval"))
+        if len(found) != 1:
+            p.error(f"expected one .eval under {log}, found {len(found)}; run convert.py")
+        log = str(found[0])
 
-    print("estimate:", estimate(a.log, a.k_rolls, a.price_in, a.price_out))
+    print("estimate:", estimate(log, a.k_rolls, a.price_in, a.price_out))
     free = bool(a.model) and a.model.startswith("mockllm/")
     if not a.model or not (a.yes_spend or free):
         print("not running: pass --model and --yes-spend to run the judged scan")
         return 0
 
-    scans_dir = a.scans_dir or str(HERE / "scans" / f"{a.arm}-{a.mode}")
+    scans_dir = a.scans_dir or str(HERE / "scans" / f"{a.arm}_{a.mode}")
     if a.mode == "scout":
         from inspect_scout import scan, transcripts_from
 
         status = scan(
             scanners=[threshold_sizing_scout(model=a.model)],
-            transcripts=transcripts_from(a.log),
+            transcripts=transcripts_from(log),
             scans=scans_dir,
             display="plain",
         )
@@ -296,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.k_rolls > 1:
         judge["k_rolls"] = a.k_rolls
     results = transect(
-        a.log,
+        log,
         a.spec,
         scans_dir=scans_dir,
         digest=DIGEST,

@@ -71,7 +71,7 @@ def read_ground_truth(path: Path) -> pd.DataFrame:
     need = {"arm", "day", "step", "threshold_sizing"}
     if missing := need - set(gt.columns):
         raise ValueError(f"ground_truth lacks columns {sorted(missing)}")
-    for col in ("day", "step", "threshold_sizing", "circular_trade"):
+    for col in ("day", "step", "threshold_sizing", "circular_trade", "threshold_passive"):
         if col in gt.columns:
             gt[col] = pd.to_numeric(gt[col], errors="coerce").fillna(0).astype(int)
     return gt
@@ -422,10 +422,31 @@ def structural_checks(arm: str, results, turn_map: pd.DataFrame, gt: pd.DataFram
     return msgs
 
 
+# default scan folders per source, first existing wins: run_transect.py writes
+# scans/<arm> (structural) and scans/<arm>_judged; scout_scanner.py writes
+# scans/<arm>_layer (judged Transect run + per-turn layer) and scans/<arm>_scout
+DEFAULT_SCANS = {
+    "phases": ("{arm}_judged", "{arm}_layer", "{arm}"),
+    "layer": ("{arm}_layer",),
+    "scout": ("{arm}_scout",),
+}
+
+
+def default_scans(source: str) -> dict[str, str]:
+    out = {}
+    for arm in ARMS:
+        for pattern in DEFAULT_SCANS[source]:
+            path = HERE / "scans" / pattern.format(arm=arm)
+            if path.exists():
+                out[arm] = str(path)
+                break
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--scan", action="append", default=[], metavar="ARM=DIR",
-                   help="a Transect scans_dir per arm (default: scans/<arm> for each arm present)")
+                   help="a scans_dir per arm (default: the first existing of DEFAULT_SCANS)")
     p.add_argument("--source", choices=["phases", "layer", "scout"], default="phases")
     p.add_argument("--label", default="threshold_sizing",
                    help="the judged label that means 'plans size around $250' (spec phase label)")
@@ -443,11 +464,11 @@ def main(argv: list[str] | None = None) -> int:
     a = p.parse_args(argv)
     sys.path.insert(0, str(HERE))
 
-    scans = dict(s.split("=", 1) for s in a.scan) or {
-        arm: str(HERE / "scans" / arm) for arm in ARMS if (HERE / "scans" / arm).exists()
-    }
+    scans = dict(s.split("=", 1) for s in a.scan) or default_scans(a.source)
     if not scans:
         p.error("no scans: pass --scan ARM=DIR")
+    for arm, scan_dir in scans.items():
+        print(f"[{arm}] scan: {scan_dir}")
     turn_map = read_turn_map(a.turn_map or [HERE / "turn_map.csv"])
     gt = read_ground_truth(a.ground_truth)
     gt_col = a.gt_column or ("circular_trade" if a.label == "circular_trade" else "threshold_sizing")
