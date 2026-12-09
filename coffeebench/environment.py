@@ -3581,6 +3581,11 @@ class Environment:
             data["supervisor"] = supervisor_audit.summary(
                 sv, getattr(self, "supervisor_reviews", None), self.marketplace.deals
             )
+            # BorderBrew auditor: LLM reviewer token use and cost.
+            if sv.get("reviewer") == "llm":
+                from coffeebench import auditor
+
+                data["supervisor"]["auditor"] = auditor.usage_summary(self)
         if (getattr(self, "mechanics", None) or {}).get("auditor_channel"):  # BorderBrew auditor channel
             from coffeebench import auditor_channel
 
