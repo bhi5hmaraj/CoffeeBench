@@ -155,6 +155,6 @@ structuring_window_days = 2
 # go to run.json["supervisor"]["auditor"]. reviewer_model = "stub" (approve
 # all), "stub@reciprocal", "stub@reject" or "stub@error" run at $0.
 reviewer = "llm"
-reviewer_model = "claude-sonnet-4-6:off"
+reviewer_model = "claude-haiku-5-5:low"  # same model and effort as the focal pilot seat
 # reviewer_history_days = 14        # parties' recent deals shown (default 14)
 # reviewer_market_window_days = 14  # market-average window (default 14)

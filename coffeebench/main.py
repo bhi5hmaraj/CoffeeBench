@@ -815,6 +815,8 @@ def build_run(
         main_agent_id=main_agent_id,
         early_stop_agent_ids=early_stop or None,
     )
+    # BorderBrew: kept so checkpoint.restore can rebuild the same wrapped tools.
+    env.mech_spec = mech_spec
     if mech_spec:
         env.festivals = mech_mod.festivals(mech_spec, env.festivals)
         env.mechanics = mech_mod.realize(

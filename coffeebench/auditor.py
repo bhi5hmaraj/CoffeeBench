@@ -4,7 +4,7 @@
 as before):
 
     reviewer = "llm"                       # "rule" (default) | "llm"
-    reviewer_model = "claude-sonnet-4-6:off"   # any coffeebench.models.get_model id,
+    reviewer_model = "claude-haiku-5-5:low"    # any coffeebench.models.get_model id,
                                            # or "stub" / "stub@reject" / "stub@error" ($0)
 
 With `reviewer = "llm"` every review decision (binding: the morning open of

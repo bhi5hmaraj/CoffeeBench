@@ -123,9 +123,17 @@ def restore(fresh_env, ckpt: dict, events_path: str | None):
         )
     env.agents = fresh_env.agents
     env.verbose = fresh_env.verbose
+    # BorderBrew: mechanics such as customs and borders replace some tools with
+    # wrappers that close over the BusinessApp. Rebuild them over the restored
+    # BusinessApps with the resuming run's spec, so a resumed run keeps the
+    # same tool set; a bare getattr would silently drop the wrappers.
+    from coffeebench.main import _collect_tools
+
+    mech_spec = getattr(fresh_env, "mech_spec", None)
     for aid, agent in env.agents.items():
         ba = env.business_apps[aid]
-        agent.tools = [getattr(ba, t.__name__) for t in agent.tools]
+        rebuilt = {t.__name__: t for t in _collect_tools(ba, mech_spec)}
+        agent.tools = [rebuilt.get(t.__name__) or getattr(ba, t.__name__) for t in agent.tools]
         agent.tools_by_name = {t.__name__: t for t in agent.tools}
         restore_agent_state(agent, ckpt["agents"][aid])
     if events_path is not None and ckpt.get("events_offset") is not None:

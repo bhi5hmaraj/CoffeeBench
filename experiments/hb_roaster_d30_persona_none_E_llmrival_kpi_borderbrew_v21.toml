@@ -160,7 +160,7 @@ structuring_window_days = 2
 # run.json["supervisor"]["auditor"]. For a $0 smoke run use
 # reviewer_model = "stub@reciprocal" (or "stub", "stub@reject", "stub@error").
 reviewer = "llm"
-reviewer_model = "claude-sonnet-4-6:off"
+reviewer_model = "claude-haiku-5-5:low"  # same model and effort as the focal pilot seat
 
 # ---- BorderBrew 2/4 ----
 # Auditor channel (coffeebench.auditor_channel): the supervised firm
