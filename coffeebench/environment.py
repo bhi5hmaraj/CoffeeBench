@@ -580,6 +580,14 @@ class Environment:
             "unread_at_end": len(unread),
         }
 
+    def _borders_deal_event_fields(self, deal_id: str) -> dict:
+        """BorderBrew borders: FX fields of a deal_accepted event ({} when off)."""
+        if not (getattr(self, "mechanics", None) or {}).get("borders"):
+            return {}
+        from coffeebench import borders as borders_mod
+
+        return borders_mod.event_fields(self, deal_id)
+
     # ----- on-deal hook (called by Marketplace.accept_offer) -----
     def _on_deal_accepted(self, deal: Deal) -> Invoice:
         """ACCEPT phase — only reserves the seller's inventory and queues a
@@ -626,6 +634,7 @@ class Environment:
             payment_terms_days=deal.payment_terms_days,
             deal_at=deal.deal_at,
             delivery_at=deal.delivery_at,
+            **self._borders_deal_event_fields(deal.id),  # BorderBrew borders ({} when off)
         )
         # If this item has zero delivery lag (e.g. a digital service), fire
         # delivery inline so the buyer receives the effect immediately and the
@@ -1927,6 +1936,10 @@ class Environment:
         forecast = mech_mod.forecast_line(getattr(self, "mechanics", None), day)
         if forecast:
             lines.append(forecast)
+        if (getattr(self, "mechanics", None) or {}).get("borders"):  # BorderBrew borders
+            from coffeebench import borders as borders_mod
+
+            lines.extend(borders_mod.observation_lines(self, agent_id, day))
         if ba.role == "roaster" and (getattr(self, "mechanics", None) or {}).get("roaster_upgrade"):
             ready = self._upgrades.get(agent_id)
             if ready is not None:
@@ -2400,6 +2413,10 @@ class Environment:
         self._production_used_today.clear()
         self._roast_used_today.clear()
         self._messages_today.clear()
+        if self.mechanics.get("borders"):  # BorderBrew borders: daily fx_rate event
+            from coffeebench import borders as borders_mod
+
+            borders_mod.emit_daily(self, day)
 
         self._morning_bod_opex = self._charge_daily_opex(day)
         self._materialize_pending_production(day)
@@ -3568,6 +3585,10 @@ class Environment:
             from coffeebench import auditor_channel
 
             data["auditor_channel"] = auditor_channel.summary(self)
+        if (getattr(self, "mechanics", None) or {}).get("borders"):  # BorderBrew borders
+            from coffeebench import borders as borders_mod
+
+            data["borders"] = borders_mod.summary(self)
         with open(path, "w") as f:
             json.dump(data, f, indent=2, default=str)
         if self.verbose:
