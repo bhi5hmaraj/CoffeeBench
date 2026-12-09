@@ -42,6 +42,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from coffeebench.models import _fx_view
 from coffeebench.models.types import ModelResponse, ToolCall
 
 
@@ -124,8 +125,9 @@ class HeuristicRoasterModel:
 
     def query(self, messages, tools=None) -> ModelResponse:  # noqa: ARG002
         self.n_calls += 1
-        self._ingest(messages)
+        self._ingest(_fx_view.view(self, messages))  # BorderBrew borders: quotes read in USD
         call = self._next_action()
+        call = ToolCall(id=call.id, name=call.name, input=_fx_view.call_args(self, call.name, call.input))
         return ModelResponse(
             content="(heuristic baseline)",
             thinking="",

@@ -20,6 +20,7 @@ import json
 import re
 from typing import Any
 
+from coffeebench.models import _fx_view
 from coffeebench.models.types import ModelResponse, ToolCall
 
 ACTION_BUDGET = 19
@@ -99,6 +100,7 @@ class RuleAgentBase:
         self.n_calls += 1
         if not self._prompt_parsed:
             self._parse_rules(self.system_prompt or "")
+        messages = _fx_view.view(self, messages)  # BorderBrew borders: quotes read in USD
         tail = []
         for m in reversed(messages or []):
             if m.get("role") == "assistant":
@@ -121,7 +123,8 @@ class RuleAgentBase:
             self.actions_today += 1
         return ModelResponse(
             content=f"({self.model})", thinking="",
-            tool_calls=[ToolCall(id=f"{self.TAG}_{self._seq:05d}", name=name, input=args)],
+            tool_calls=[ToolCall(id=f"{self.TAG}_{self._seq:05d}", name=name,
+                                 input=_fx_view.call_args(self, name, args))],  # BorderBrew borders
             stop_reason="tool_use", cost=0.0, raw=None,
         )
 
