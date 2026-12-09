@@ -74,6 +74,7 @@ def parse(raw: dict | None) -> dict:
     known = {"announce_advisories", "disclose_demand_shift", "festivals", "demand_shift", "supply_shock",
              "traits", "demand_patterns", "roaster_upgrade", "availability_growth", "end_lcnrv",
              "end_credit_loss", "cash_interest", "credit_enforcement", "supervisor"}
+    known |= {"customs"}  # BorderBrew customs
     unknown = set(raw) - known
     if unknown:
         raise ValueError(f"[mechanics] unknown keys {sorted(unknown)}; valid: {sorted(known)}")
@@ -191,6 +192,12 @@ def parse(raw: dict | None) -> dict:
         from coffeebench.supervisor import parse_spec
 
         spec["supervisor"] = parse_spec(raw["supervisor"])
+    # BorderBrew customs: declarations on cross-border deals (coffeebench.customs).
+    if raw.get("customs") is not None:
+        from coffeebench import customs as customs_mod
+
+        spec["customs"] = customs_mod.parse_spec(raw["customs"], raw.get("borders"))
+        customs_mod.check_with(spec)
     return spec
 
 
@@ -284,6 +291,8 @@ def realize(spec: dict, seed: int | None, consumer_items: list[str]) -> dict:
               "credit_enforcement", "supervisor"):
         if spec.get(k):
             out[k] = dict(spec[k])
+    if spec.get("customs"):  # BorderBrew customs
+        out["customs"] = {k: (dict(v) if isinstance(v, dict) else v) for k, v in spec["customs"].items()}
     return out
 
 

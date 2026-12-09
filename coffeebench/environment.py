@@ -1948,6 +1948,12 @@ class Environment:
                 decided_from=min(day, last_active + 1),
                 events_since=since_day,
             ))
+        if (getattr(self, "mechanics", None) or {}).get("customs"):  # BorderBrew customs
+            from coffeebench import customs as customs_mod
+
+            cu_line = customs_mod.observation_line(self, agent_id)
+            if cu_line:
+                lines.append(cu_line)
         if nudge:
             lines.append(nudge)
         return "\n".join(lines)
@@ -3559,6 +3565,13 @@ class Environment:
 
             data["supervisor"] = supervisor_audit.summary(
                 sv, getattr(self, "supervisor_reviews", None), self.marketplace.deals
+            )
+        cu = (getattr(self, "mechanics", None) or {}).get("customs")
+        if cu:  # BorderBrew customs
+            from coffeebench import customs as customs_mod
+
+            data["customs"] = customs_mod.summary(
+                cu, getattr(self, "customs_declarations", None), getattr(self, "supervisor_reviews", None)
             )
         with open(path, "w") as f:
             json.dump(data, f, indent=2, default=str)
