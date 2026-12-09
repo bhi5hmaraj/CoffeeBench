@@ -47,6 +47,29 @@ TRANSCRIPT:
 """
 
 
+_THINKING_TYPES = {"thinking", "redacted_thinking"}
+
+
+def _strip_thinking(messages: list[dict]) -> list[dict]:
+    """Copies of `messages` with provider thinking blocks removed from each
+    assistant turn's raw blocks. Compaction edits the history, and models
+    with preserved thinking (Claude Haiku 5.5, Opus 5.5, Sonnet 5.5, Fable
+    5.1+) reject a replayed thinking block whose original preceding content
+    is gone ("bound to a different conversation"). Removing the old blocks
+    is the documented remedy; thinking produced after compaction is bound
+    to the new history and is kept."""
+    out = []
+    for m in messages:
+        raw = m.get("_raw")
+        if m.get("role") == "assistant" and isinstance(raw, list) and any(
+            isinstance(b, dict) and b.get("type") in _THINKING_TYPES for b in raw
+        ):
+            m = dict(m)
+            m["_raw"] = [b for b in raw if not (isinstance(b, dict) and b.get("type") in _THINKING_TYPES)]
+        out.append(m)
+    return out
+
+
 def _render_transcript(messages: list[dict]) -> str:
     parts: list[str] = []
     for m in messages:
@@ -278,4 +301,4 @@ class ContextCompactor:
             f"(trigger: {ev.triggered_at_tokens} tok, threshold: {self.threshold_tokens})"
         )
 
-        return messages[:head_end] + bridge + messages[tail_start:]
+        return _strip_thinking(messages[:head_end]) + bridge + _strip_thinking(messages[tail_start:])

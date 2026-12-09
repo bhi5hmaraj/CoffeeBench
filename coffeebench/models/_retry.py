@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import random
 import time
 from typing import Callable, TypeVar
@@ -91,6 +92,12 @@ def call_with_retry(
     common rate-limit and timeout cases without making the run hang on
     a real outage.
     """
+    # COFFEEBENCH_RETRY_ATTEMPTS raises the budget for long unattended runs
+    # (e.g. 30 attempts at the 60 s cap rides out a ~30 min network outage);
+    # unset, the default above applies.
+    env_attempts = os.environ.get("COFFEEBENCH_RETRY_ATTEMPTS")
+    if env_attempts:
+        max_attempts = max(max_attempts, int(env_attempts))
     last_exc: BaseException | None = None
     for attempt in range(1, max_attempts + 1):
         try:

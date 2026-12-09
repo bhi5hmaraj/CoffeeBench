@@ -64,6 +64,14 @@ class AnthropicModel:
                 "cache_read": 0.50,
                 "output": 25.00,
             },
+            # Haiku 5.5: rates for prompts up to 100K tokens ($0.50 / $2.50
+            # per MTok beyond); cache write 1.25x, cache read 0.1x input.
+            "claude-haiku-5-5": {
+                "input": 0.10,
+                "cache_write": 0.125,
+                "cache_read": 0.01,
+                "output": 0.50,
+            },
             "claude-haiku-4-5": {
                 "input": 1.00,
                 "cache_write": 1.25,
@@ -213,7 +221,10 @@ class AnthropicModel:
         # `output_config.effort`. An explicit `budget_tokens` is rejected, so
         # there is no per-model budget path any more.
         if not self._skip_thinking:
-            kwargs["thinking"] = {"type": "adaptive"}
+            # display "summarized": record a readable summary of the
+            # reasoning (stored as the step's `thought`). Display changes
+            # visibility only; thinking and billing are the same.
+            kwargs["thinking"] = {"type": "adaptive", "display": "summarized"}
             kwargs["extra_body"] = {"output_config": {"effort": self.effort}}
         if self.system_prompt:
             kwargs["system"] = [
@@ -359,13 +370,19 @@ class AnthropicModel:
             "last_input_tokens": self.last_input_tokens,
         }
 
-    def summarize(self, instructions: str, content: str, max_tokens: int = 4096) -> str:
+    def summarize(self, instructions: str, content: str, max_tokens: int = 16000) -> str:
         kwargs: dict = {
             "model": self.model,
             "system": instructions,
             "messages": [{"role": "user", "content": content}],
             "max_tokens": int(max_tokens),
         }
+        # Models that think by default (Claude Haiku 5.5, Opus 5.5, Sonnet
+        # 5.5, Fable) spend output tokens on thinking first: with a small
+        # cap the summary text came back empty. A summary needs little
+        # reasoning, so run it at low effort when effort is in use.
+        if self.effort is not None and not self._skip_thinking:
+            kwargs["extra_body"] = {"output_config": {"effort": "low"}}
         if not self._skip_temperature:
             kwargs["temperature"] = self.temperature
 
