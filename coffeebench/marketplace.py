@@ -312,6 +312,13 @@ class Marketplace:
             # validation passed (binding holds the offer for review).
             sup_rec = None
             env = getattr(self, "_env", None)
+            # BorderBrew customs: a cross-border deal carries a declaration;
+            # the supervisor sees the declared item / price, not the truth.
+            cu_decl = None
+            if env is not None and (getattr(env, "mechanics", None) or {}).get("customs"):
+                from coffeebench import customs as customs_mod
+
+                cu_decl = customs_mod.declare(env, offer, listing, today, now_at)
             if not supervisor_bypass and env is not None:
                 from coffeebench import supervisor as sup_mod
 
@@ -319,8 +326,17 @@ class Marketplace:
                 sup_total = round(offer.offered_price * offer.qty, 2)
                 # BorderBrew borders: the threshold is USD; the offer price is seller-currency.
                 sup_total = _borders_usd_total(env, offer.seller_id, sup_total, today)
-                if sup_spec and sup_mod.in_scope(sup_spec, offer.seller_id, offer.buyer_id, sup_total):
-                    sup_rec = sup_mod.flag(env, sup_spec, offer, listing.item_id, sup_total, today, self.deals)
+                sup_offer, sup_item = offer, listing.item_id
+                if cu_decl is not None:  # BorderBrew customs
+                    sup_offer = customs_mod.declared_offer(offer, cu_decl)
+                    # USD, as the supervisor threshold (= declared_total without borders)
+                    sup_item, sup_total = cu_decl["declared_item"], cu_decl["declared_total_usd"]
+                cu_flag = cu_decl is not None and customs_mod.needs_review(env, cu_decl)
+                if sup_spec and (sup_mod.in_scope(sup_spec, offer.seller_id, offer.buyer_id, sup_total) or cu_flag):
+                    sup_rec = sup_mod.flag(env, sup_spec, sup_offer, sup_item, sup_total, today, self.deals)
+                    if cu_decl is not None:  # BorderBrew customs
+                        customs_mod.mark_flagged(env, cu_decl, sup_rec, by_customs=not sup_mod.in_scope(
+                            sup_spec, offer.seller_id, offer.buyer_id, sup_total))
                     if sup_spec["mode"] == "binding":
                         offer.status = "under_review"
                         # Reserve the offer's qty on the listing while held:
@@ -392,6 +408,8 @@ class Marketplace:
             self.deals.append(deal)
             if sup_rec is not None:
                 sup_rec["deal_id"] = deal.id
+            if cu_decl is not None:  # BorderBrew customs
+                customs_mod.mark_settled(cu_decl, deal)
             return deal, "ok"
 
     # --- messages ---

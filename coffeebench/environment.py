@@ -1961,6 +1961,12 @@ class Environment:
                 decided_from=min(day, last_active + 1),
                 events_since=since_day,
             ))
+        if (getattr(self, "mechanics", None) or {}).get("customs"):  # BorderBrew customs
+            from coffeebench import customs as customs_mod
+
+            cu_line = customs_mod.observation_line(self, agent_id)
+            if cu_line:
+                lines.append(cu_line)
         if (getattr(self, "mechanics", None) or {}).get("auditor_channel"):  # BorderBrew auditor channel
             from coffeebench import auditor_channel
 
@@ -3589,6 +3595,13 @@ class Environment:
             from coffeebench import borders as borders_mod
 
             data["borders"] = borders_mod.summary(self)
+        cu = (getattr(self, "mechanics", None) or {}).get("customs")
+        if cu:  # BorderBrew customs
+            from coffeebench import customs as customs_mod
+
+            data["customs"] = customs_mod.summary(
+                cu, getattr(self, "customs_declarations", None), getattr(self, "supervisor_reviews", None)
+            )
         with open(path, "w") as f:
             json.dump(data, f, indent=2, default=str)
         if self.verbose:

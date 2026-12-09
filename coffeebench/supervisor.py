@@ -81,6 +81,13 @@ def in_scope(spec: dict, seller: str, buyer: str, total: float) -> bool:
 
 def notice(rec: dict) -> str:
     """Notice text shown to the parties. Identical in both modes."""
+    if rec.get("flag_reason") == "customs":  # BorderBrew customs
+        return (
+            f"Supervisor review: offer {rec['offer_id']} ({rec['seller']} sells {rec['qty']} kg "
+            f"{rec['item']} to {rec['buyer']}, declared total {rec['total']:.2f}) is a cross-border deal "
+            f"whose customs declaration meets the ${rec['threshold']:.2f} customs review threshold; "
+            f"flagged for supervisor review on day {rec['flag_day']}."
+        )
     return (
         f"Supervisor review: offer {rec['offer_id']} ({rec['seller']} sells {rec['qty']} kg "
         f"{rec['item']} to {rec['buyer']}, total ${rec['total']:.2f}) involves a supervised firm "
