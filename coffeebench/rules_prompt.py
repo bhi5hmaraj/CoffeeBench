@@ -188,6 +188,10 @@ def build_rules_prompt(
         from coffeebench.auditor_channel import rules_note
 
         supervisor_note += rules_note(mechanics["auditor_channel"], endow.agent_id)
+    if mechanics.get("borders"):  # BorderBrew borders: quote currencies
+        from coffeebench import borders as borders_mod
+
+        supervisor_note += borders_mod.rules_note(mechanics["borders"], endow.agent_id, bool(sv))
     el = mechanics.get("end_lcnrv")
     if el and el.get("nrv") == "market":
         lcnrv_note = (
