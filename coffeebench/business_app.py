@@ -689,6 +689,7 @@ class BusinessApp:
             "delivery_day": deal.delivery_at // 1440,
             "delivery_at": deal.delivery_at,
         }
+        out.update(_borders_tool_fields(env, deal.id))  # BorderBrew borders ({} when off)
         if rec is not None and rec.get("deal_id") == deal.id and rec["outcome"] == "advisory_logged":
             out["supervisor"] = (
                 f"{sup_mod.notice(rec)} Advisory review: logged only; the deal executed now."
@@ -733,6 +734,7 @@ class BusinessApp:
             row["delivery_day"] = d.delivery_at // 1440
             row["accepted"] = format_min(d.deal_at)
             row["delivers"] = format_min(d.delivery_at)
+            row.update(_borders_tool_fields(getattr(self, "_env", None), d.id))  # BorderBrew borders
             out.append(row)
         return {"status": "success", "count": len(out), "deals": out}
 
@@ -2307,3 +2309,12 @@ class BusinessApp:
             "status": "success",
             "message": "Sleeping until next event or tomorrow's morning.",
         }
+
+
+def _borders_tool_fields(env, deal_id: str) -> dict:
+    """BorderBrew borders: a deal's FX block for tool results ({} when off)."""
+    if not (getattr(env, "mechanics", None) or {}).get("borders"):
+        return {}
+    from coffeebench import borders as borders_mod
+
+    return borders_mod.tool_fields(env, deal_id)

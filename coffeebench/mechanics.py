@@ -74,6 +74,7 @@ def parse(raw: dict | None) -> dict:
     known = {"announce_advisories", "disclose_demand_shift", "festivals", "demand_shift", "supply_shock",
              "traits", "demand_patterns", "roaster_upgrade", "availability_growth", "end_lcnrv",
              "end_credit_loss", "cash_interest", "credit_enforcement", "supervisor"}
+    known |= {"borders"}  # BorderBrew borders
     unknown = set(raw) - known
     if unknown:
         raise ValueError(f"[mechanics] unknown keys {sorted(unknown)}; valid: {sorted(known)}")
@@ -191,6 +192,11 @@ def parse(raw: dict | None) -> dict:
         from coffeebench.supervisor import parse_spec
 
         spec["supervisor"] = parse_spec(raw["supervisor"])
+    # BorderBrew borders: countries / currencies / FX (coffeebench.borders).
+    if raw.get("borders") is not None:
+        from coffeebench import borders as borders_mod
+
+        spec["borders"] = borders_mod.parse_spec(raw["borders"])
     return spec
 
 
@@ -284,6 +290,10 @@ def realize(spec: dict, seed: int | None, consumer_items: list[str]) -> dict:
               "credit_enforcement", "supervisor"):
         if spec.get(k):
             out[k] = dict(spec[k])
+    if spec.get("borders"):  # BorderBrew borders: seeded daily FX rate paths
+        from coffeebench import borders as borders_mod
+
+        out["borders"] = borders_mod.realize(spec["borders"], seed)
     return out
 
 
