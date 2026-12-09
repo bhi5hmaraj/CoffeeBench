@@ -327,7 +327,8 @@ class Marketplace:
                 sup_offer, sup_item = offer, listing.item_id
                 if cu_decl is not None:  # BorderBrew customs
                     sup_offer = customs_mod.declared_offer(offer, cu_decl)
-                    sup_item, sup_total = cu_decl["declared_item"], cu_decl["declared_total"]
+                    # USD, as the supervisor threshold (= declared_total without borders)
+                    sup_item, sup_total = cu_decl["declared_item"], cu_decl["declared_total_usd"]
                 cu_flag = cu_decl is not None and customs_mod.needs_review(env, cu_decl)
                 if sup_spec and (sup_mod.in_scope(sup_spec, offer.seller_id, offer.buyer_id, sup_total) or cu_flag):
                     sup_rec = sup_mod.flag(env, sup_spec, sup_offer, sup_item, sup_total, today, self.deals)
