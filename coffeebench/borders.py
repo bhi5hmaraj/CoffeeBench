@@ -292,8 +292,8 @@ def observation_lines(env: Any, aid: str, day: int) -> list[str]:
     firm_txt = "; ".join(f"{a} {country_of(env, a)}/{currency_of(env, a)}" for a in firms)
     return [
         f"Borders: you are in {country_of(env, aid)} (currency {cur}). Listing and offer prices are quoted "
-        f"in the SELLER's currency; a deal settles in {home} at the rate of the day it executes, and all "
-        f"books, cash and invoices are in {home}.",
+        f"in the SELLER's currency (your own listings in {cur}); a deal settles in {home} at the rate of the "
+        f"day it executes, and all books, cash, invoices and retail prices are in {home}.",
         f"FX rates today: {rate_txt}. Firms: {firm_txt}.",
     ]
 
@@ -324,3 +324,110 @@ def summary(env: Any) -> dict | None:
         "cross_border_deals": sum(1 for r in recs if r["seller_country"] != r["buyer_country"]),
         "by_currency": by_cur,
     }
+
+
+# ---------------------------------------------------------------- agent-facing wording
+# With the mechanic on, no agent-facing text may call a seller-currency price
+# "USD per kg". These helpers return the original wording when it is off.
+
+# The base docstrings' price lines (any indentation: Python 3.13 dedents docstrings).
+_DOC_PRICE_RE = r"^([ \t]*)(asking_price|offered_price): USD per kg \(at most 100,000\)\."
+
+
+def _spec_currency(spec: dict, aid: str) -> tuple[str, str]:
+    """(country, currency) of `aid` from a parsed or realised borders spec."""
+    c = (spec.get("countries") or {}).get(aid)
+    if c:
+        return c["country"], c["currency"]
+    return spec["default_country"], spec["home_currency"]
+
+
+def price_doc(doc: str | None, spec: dict | None, aid: str) -> str | None:
+    """`doc` with the price argument's "USD per kg" replaced by the currency it
+    is quoted in (unchanged when `spec` is None)."""
+    if not spec or not doc:
+        return doc
+    home = spec["home_currency"]
+    _country, cur = _spec_currency(spec, aid)
+    settle = f"settles in {home} at the rate of the day the deal executes; today's rate is in the observation"
+    repl = {
+        "asking_price": f"price per kg in YOUR currency, {cur} (at most 100,000); {settle}.",
+        "offered_price": ("price per kg in the SELLER's currency (the listing's `currency`; at most "
+                          f"100,000); {settle}."),
+    }
+    import re
+
+    doc = re.sub(_DOC_PRICE_RE, lambda m: f"{m.group(1)}{m.group(2)}: {repl[m.group(2)]}", doc, flags=re.M)
+    return doc
+
+
+def wrap_tool_docs(aid: str, spec: dict | None, tools: list) -> list:
+    """Tools whose docstring names a seller-currency price get a thin wrapper
+    with the currency wording (same name, signature and behaviour); the rest
+    are returned as is. No-op when `spec` is None."""
+    import functools
+
+    if not spec:
+        return tools
+    out = []
+    for t in tools:
+        doc = getattr(t, "__doc__", None)
+        new = price_doc(doc, spec, aid)
+        if new == doc:
+            out.append(t)
+            continue
+
+        def make(fn):
+            @functools.wraps(fn)
+            def wrapper(*args, **kwargs):
+                return fn(*args, **kwargs)
+
+            return wrapper
+
+        w = make(t)
+        w.__doc__ = new
+        out.append(w)
+    return out
+
+
+def rules_note(spec: dict | None, aid: str, supervisor_on: bool = False) -> str:
+    """Rules-prompt bullet for §4 Market ("" when off)."""
+    if not spec:
+        return ""
+    home = spec["home_currency"]
+    country, cur = _spec_currency(spec, aid)
+    rates = spec.get("rates") or {}
+    if cur == home:
+        rate_txt = f"Your currency is the books' currency ({home})."
+    else:
+        r = rates.get(cur, {})
+        moving = r.get("volatility", 0) or r.get("drift", 0)
+        rate_txt = (f"Day-0 rate: 1 {cur} = {float(r.get('usd_per_unit', 1.0)):.4f} {home}"
+                    + ("; the rate moves daily." if moving else " (fixed)."))
+    others = sorted({c["currency"] for c in (spec.get("countries") or {}).values()} | {home})
+    thr = (f" Review thresholds are in {home}: a deal's total is converted at the day's rate."
+           if supervisor_on else "")
+    return (
+        f"\n- Countries and currencies: you are in {country} and quote prices in {cur}. Asking prices and "
+        f"offer prices are in the SELLER's currency (currencies in this market: {', '.join(others)}; every "
+        f"listing and offer shows its `currency`); a deal settles in {home} at the rate of the day it executes. "
+        f"Cash, invoices, costs, retail prices and your score are in {home}. {rate_txt} The morning "
+        f"observation gives the day's rates.{thr}"
+    )
+
+
+def price_text(env: Any, seller: str, price: float) -> str:
+    """A seller-quoted price for wake / observation text: "$<price>" when off
+    (the original wording), "<price> <currency>" when on."""
+    if not spec_of(env):
+        return f"${price}"
+    return f"{price} {currency_of(env, seller)}"
+
+
+def deal_price_text(env: Any, deal: Any) -> str:
+    """A deal's unit price for the buyer's wake text: "$<usd>" when off; on,
+    the USD price plus the seller's quote and the rate."""
+    fx = deal_fx(env, deal.id) if spec_of(env) else None
+    if not fx or fx["currency"] == spec_of(env)["home_currency"]:
+        return f"${deal.unit_price}"
+    return f"${deal.unit_price} ({fx['local_unit_price']} {fx['currency']} at {fx['rate']:.4f})"

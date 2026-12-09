@@ -563,6 +563,10 @@ def _collect_tools(business_app: BusinessApp, mech_spec: dict | None = None) -> 
         from coffeebench import customs as customs_mod
 
         out = customs_mod.wrap_tools(business_app, out)
+    if (mech_spec or {}).get("borders"):  # BorderBrew borders: price args name their currency
+        from coffeebench import borders as borders_mod
+
+        out = borders_mod.wrap_tool_docs(business_app.agent_id, mech_spec["borders"], out)
     return out
 
 

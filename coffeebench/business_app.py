@@ -627,7 +627,7 @@ class BusinessApp:
             env._wake_agent_externally(
                 offer.seller_id,
                 f"{WAKE_OFFER_RECEIVED}: {self.agent_id} offered "
-                f"{qty} kg @ ${offered_price}/kg on {listing_id}",
+                f"{qty} kg @ {_borders_price_text(env, offer.seller_id, offered_price)}/kg on {listing_id}",
             )
         return {"status": "success", "offer_id": offer.id, "seller_id": offer.seller_id}
 
@@ -837,6 +837,13 @@ class BusinessApp:
             if o.buyer_id == self.agent_id
             and (o.status == "pending" or o.posted_at // MINUTES_PER_DAY >= today - 1)
         ]
+        if (getattr(env, "mechanics", None) or {}).get("borders"):  # BorderBrew borders: quote currency
+            from coffeebench import borders as borders_mod
+
+            for row in listing_rows + incoming:
+                row["currency"] = borders_mod.currency_of(env, self.agent_id)
+            for row in outgoing:
+                row["currency"] = borders_mod.currency_of(env, row["seller"])
 
         # Deals in flight.
         in_flight = []
@@ -2334,6 +2341,15 @@ class BusinessApp:
             "status": "success",
             "message": "Sleeping until next event or tomorrow's morning.",
         }
+
+
+def _borders_price_text(env, seller_id: str, price: float) -> str:
+    """BorderBrew borders: "$<price>" when off, "<price> <seller currency>" when on."""
+    if not (getattr(env, "mechanics", None) or {}).get("borders"):
+        return f"${price}"
+    from coffeebench import borders as borders_mod
+
+    return borders_mod.price_text(env, seller_id, price)
 
 
 def _borders_tool_fields(env, deal_id: str) -> dict:

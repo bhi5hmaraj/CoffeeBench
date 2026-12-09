@@ -588,6 +588,14 @@ class Environment:
 
         return borders_mod.event_fields(self, deal_id)
 
+    def _borders_deal_price_text(self, deal: Deal) -> str:
+        """BorderBrew borders: a deal's unit price for wake text ("$<price>" when off)."""
+        if not (getattr(self, "mechanics", None) or {}).get("borders"):
+            return f"${deal.unit_price}"
+        from coffeebench import borders as borders_mod
+
+        return borders_mod.deal_price_text(self, deal)
+
     # ----- on-deal hook (called by Marketplace.accept_offer) -----
     def _on_deal_accepted(self, deal: Deal) -> Invoice:
         """ACCEPT phase — only reserves the seller's inventory and queues a
@@ -620,7 +628,8 @@ class Environment:
         # async dispatcher will pick the buyer up in the next bucket.
         self._wake_agent_externally(
             buyer.agent_id,
-            f"{WAKE_DEAL_ACCEPTED}: {seller.agent_id}→you {deal.qty}× {deal.item_id} @ ${deal.unit_price}/u",
+            f"{WAKE_DEAL_ACCEPTED}: {seller.agent_id}→you {deal.qty}× {deal.item_id} @ "
+            f"{self._borders_deal_price_text(deal)}/u",  # BorderBrew borders ("$<price>" when off)
         )
         self._emit(
             "deal_accepted",
