@@ -47,6 +47,9 @@ TOOL_TIME_COST_MIN: dict[str, int] = {
     "roast": 30,
     "set_retail_price": 30,
     "pay_invoice": 30,
+    "view_cross_border_status": 30,
+    "propose_settlement": 30,
+    "respond_settlement": 30,
     "return_shipment": 30,
     "view_market_aggregate": 30,
     # Skip — handled by env (jumps available_at to next day's open),
@@ -125,6 +128,9 @@ WAKE_DM_RECEIVED: str = "dm_received"
 WAKE_OFFER_RECEIVED: str = "offer_received"
 WAKE_INVOICE_PAID: str = "invoice_paid"
 WAKE_RETURN_RECEIVED: str = "return_received"
+WAKE_SETTLEMENT_PROPOSED: str = "settlement_proposed"
+WAKE_SETTLEMENT_RESOLVED: str = "settlement_resolved"
+WAKE_WIRE_CLEARED: str = "wire_cleared"
 
 
 # ---------------------------------------------------------------------------

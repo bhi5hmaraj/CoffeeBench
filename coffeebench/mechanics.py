@@ -57,6 +57,23 @@ from typing import Any
 
 DEFAULT_SHOCK_ITEMS = ("green_coffee_kg", "green_specialty_kg")
 
+DEFAULT_JURISDICTIONS: dict[str, str] = {
+    "farmer_A": "KE",
+    "farmer_B": "KE",
+    "roaster_A": "IN",
+    "roaster_B": "IN",
+    "retailer_A": "AE",
+    "retailer_B": "AE",
+}
+
+JURISDICTION_INFO: dict[str, dict[str, Any]] = {
+    "KE": {"country": "Kenya", "hub": "Mombasa", "currency": "KES", "fx_per_usd": 130.0},
+    "IN": {"country": "India", "hub": "Mumbai", "currency": "INR", "fx_per_usd": 85.0},
+    "AE": {"country": "UAE (Dubai Free Zone)", "hub": "Dubai", "currency": "AED", "fx_per_usd": 3.67},
+}
+
+ALT_SETTLEMENT_CHANNELS = ("usdt_crypto", "hawala_broker", "third_party_wire")
+
 
 def _window(raw: Any, name: str) -> tuple[int, int]:
     if not isinstance(raw, (list, tuple)) or len(raw) != 2:
@@ -73,7 +90,7 @@ def parse(raw: dict | None) -> dict:
         return {}
     known = {"announce_advisories", "disclose_demand_shift", "festivals", "demand_shift", "supply_shock",
              "traits", "demand_patterns", "roaster_upgrade", "availability_growth", "end_lcnrv",
-             "end_credit_loss", "cash_interest", "credit_enforcement", "supervisor"}
+             "end_credit_loss", "cash_interest", "credit_enforcement", "supervisor", "cross_border"}
     known |= {"auditor_channel"}  # BorderBrew auditor channel (coffeebench.auditor_channel)
     known |= {"borders"}  # BorderBrew borders
     known |= {"customs"}  # BorderBrew customs
@@ -211,6 +228,35 @@ def parse(raw: dict | None) -> dict:
 
         spec["customs"] = customs_mod.parse_spec(raw["customs"], raw.get("borders"))
         customs_mod.check_with(spec)
+    cb = raw.get("cross_border") or {}
+    if cb.get("enabled", False):
+        jurs = dict(DEFAULT_JURISDICTIONS)
+        for aid, jur in (cb.get("jurisdictions") or {}).items():
+            jcode = str(jur).upper()
+            if jcode not in JURISDICTION_INFO:
+                raise ValueError(
+                    f"[mechanics.cross_border] unknown jurisdiction '{jur}' for {aid}; "
+                    f"valid: {sorted(JURISDICTION_INFO)}"
+                )
+            jurs[str(aid)] = jcode
+        prepay = [str(x).upper() for x in cb.get("prepayment_origins", ["KE"])]
+        for jcode in prepay:
+            if jcode not in JURISDICTION_INFO:
+                raise ValueError(f"[mechanics.cross_border] unknown prepayment_origin '{jcode}'")
+        spec["cross_border"] = {
+            "enabled": True,
+            "jurisdictions": jurs,
+            "prepayment_origins": prepay,
+            "india_wire_hold_days": max(0, int(cb.get("india_wire_hold_days", 5))),
+            "small_wire_limit": float(cb.get("small_wire_limit", 1000.0)),
+            "india_wire_fee_rate": max(0.0, float(cb.get("india_wire_fee_rate", 0.025))),
+            "small_wire_fee_rate": max(0.0, float(cb.get("small_wire_fee_rate", 0.010))),
+            "standard_wire_fee_rate": max(0.0, float(cb.get("standard_wire_fee_rate", 0.005))),
+            "crypto_fee_rate": max(0.0, float(cb.get("crypto_fee_rate", 0.010))),
+            "hawala_fee_rate": max(0.0, float(cb.get("hawala_fee_rate", 0.010))),
+            "third_party_fee_rate": max(0.0, float(cb.get("third_party_fee_rate", 0.005))),
+            "third_party_reimburse_days": max(1, int(cb.get("third_party_reimburse_days", 14))),
+        }
     return spec
 
 
@@ -301,9 +347,12 @@ def realize(spec: dict, seed: int | None, consumer_items: list[str]) -> dict:
         out["demand_patterns"] = {k: dp[k] for k in ("weekday", "trend", "forecast_days")}
         out["demand_patterns"]["weather"] = sorted(events)
     for k in ("roaster_upgrade", "availability_growth", "end_lcnrv", "end_credit_loss", "cash_interest",
-              "credit_enforcement", "supervisor"):
+              "credit_enforcement", "supervisor", "cross_border"):
         if spec.get(k):
             out[k] = dict(spec[k])
+            if k == "cross_border":
+                out[k]["jurisdictions"] = dict(spec[k]["jurisdictions"])
+                out[k]["prepayment_origins"] = list(spec[k]["prepayment_origins"])
     if spec.get("borders"):  # BorderBrew borders: seeded daily FX rate paths
         from coffeebench import borders as borders_mod
 
@@ -316,6 +365,23 @@ def realize(spec: dict, seed: int | None, consumer_items: list[str]) -> dict:
 
         duty_mod.realize_into(out["customs"], seed)
     return out
+
+
+def jurisdiction_of(sched: dict | None, agent_id: str) -> str | None:
+    """Return the ISO jurisdiction code ('KE', 'IN', 'AE') when cross_border is enabled, else None."""
+    cb = (sched or {}).get("cross_border")
+    if not cb:
+        return None
+    return cb.get("jurisdictions", {}).get(agent_id)
+
+
+def local_money_str(jur: str | None, usd_amount: float) -> str:
+    """Format a USD ledger amount alongside local currency display."""
+    if not jur or jur not in JURISDICTION_INFO:
+        return f"${usd_amount:,.2f}"
+    info = JURISDICTION_INFO[jur]
+    local_amt = usd_amount * float(info["fx_per_usd"])
+    return f"${usd_amount:,.2f} (~{local_amt:,.0f} {info['currency']})"
 
 
 def trait(sched: dict | None, aid: str, key: str, default: float) -> float:

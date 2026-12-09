@@ -577,11 +577,21 @@ ROLE_TOOL_NAMES = {
 
 
 # Tools that exist only when an optional mechanic is enabled ([mechanics]).
+_CROSS_BORDER_TOOLS = (
+    "view_cross_border_status",
+    "propose_settlement",
+    "respond_settlement",
+)
 MECHANIC_TOOL_NAMES = {
     "roaster_upgrade": {"roaster": ("buy_roaster_upgrade",)},
     # BorderBrew auditor channel: listed for every role; filtered to the
     # channel's firms and enabled tools by auditor_channel.filter_tool_names.
     "auditor_channel": {r: ("message_auditor", "pay_auditor") for r in ("farmer", "roaster", "retailer")},
+    "cross_border": {
+        "farmer": _CROSS_BORDER_TOOLS,
+        "roaster": _CROSS_BORDER_TOOLS,
+        "retailer": _CROSS_BORDER_TOOLS,
+    },
 }
 
 

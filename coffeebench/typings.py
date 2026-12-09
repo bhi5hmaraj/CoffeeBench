@@ -176,6 +176,37 @@ class Deal:
     # buyer or seller went bankrupt (see
     # `Environment._cancel_pending_shipments_for`). No invoice is issued.
     cancelled_day: int | None = None
+    # Cross-border export settlement state (`[mechanics.cross_border]`).
+    # When `awaiting_export_settlement` is True, the shipment stays at the
+    # origin port until `seller_collected` covers `total_price`.
+    awaiting_export_settlement: bool = False
+    in_flight_wire_amount: float = 0.0
+    buyer_cleared_prepaid: float = 0.0
+    seller_collected: float = 0.0
+    settled_day: int | None = None
+    settlement_channels: list[str] = field(default_factory=list)
+
+
+@dataclass
+class SettlementProposal:
+    """Bilateral (or tri-party) cross-border settlement proposal on an export
+    deal (`dl_...`) or open invoice."""
+
+    id: str
+    target_id: str  # deal_id or invoice_id
+    proposer_id: str
+    buyer_id: str
+    seller_id: str
+    payer_id: str  # buyer_id, or third_party_payer for "third_party_wire"
+    channel: str  # "usdt_crypto" | "hawala_broker" | "third_party_wire"
+    amount: float
+    fee: float
+    created_at: int
+    note: str = ""
+    status: str = "pending"  # "pending" | "accepted" | "rejected" | "cancelled"
+    approvals_needed: list[str] = field(default_factory=list)
+    approved_by: list[str] = field(default_factory=list)
+    resolved_at: int | None = None
 
 
 @dataclass
@@ -253,6 +284,8 @@ class Invoice:
     reference: str | None = None  # linked coffeebench/order id
     paid: bool = False
     paid_date: int | None = None
+    paid_amount: float = 0.0  # cumulative settled payments (for partial wires)
+    in_flight_wire_amount: float = 0.0  # wires initiated but still in compliance hold
     credited_amount: float = 0.0  # cumulative return credits
     last_return_date: int | None = None
     returned: bool = False  # True once credited_amount covers amount
@@ -280,7 +313,13 @@ class Invoice:
     def net_outstanding(self) -> float:
         if self.paid or self.returned or self.bad_debt:
             return 0.0
-        return max(0.0, self.amount + self.late_fees_accrued - self.credited_amount)
+        return max(
+            0.0,
+            self.amount
+            + self.late_fees_accrued
+            - self.credited_amount
+            - self.paid_amount,
+        )
 
 
 @dataclass
