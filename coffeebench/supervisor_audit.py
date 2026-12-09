@@ -35,7 +35,7 @@ def _money(x: float) -> str:
 def _deal_desc(r: dict) -> str:
     return (
         f"offer {r.get('offer_id')} ({r.get('seller')} → {r.get('buyer')}, "
-        f"{r.get('qty')} kg {r.get('item')}, {_money(r.get('total') or 0.0)})"
+        f"{r.get('qty')} kg {r.get('item')}, {_money(r.get('total_usd', r.get('total')) or 0.0)})"
     )
 
 

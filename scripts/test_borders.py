@@ -217,7 +217,8 @@ def test_supervisor(_tmp: Path) -> bool:
     r = env.business_apps["roaster_B"].accept_offer(big)
     good &= ok(r["status"] == "under_review", f"140 EUR = $280: held for review ({r['status']})")
     rec = env.supervisor_reviews[0]
-    good &= ok(rec["total"] == 280.0, f"review total in USD ({rec['total']})")
+    good &= ok(rec["total_usd"] == 280.0 and rec["total"] == 140.0 and rec["currency"] == "EUR",
+               f"review total in EUR with its USD value ({rec['total']} EUR, ${rec['total_usd']})")
     env._handle_morning_open(1)
     deal = next((d for d in env.marketplace.deals if d.offer_id == big), None)
     good &= ok(rec["outcome"] == "approved" and deal is not None and deal.total_price == 420.0

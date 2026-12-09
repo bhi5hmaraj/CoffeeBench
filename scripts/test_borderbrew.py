@@ -108,8 +108,9 @@ def test_customs_fx(tmp: Path) -> bool:
     oid, r = deal_via_tools(env, "roaster_B", "retailer_A", 16, 20.0)
     good &= ok(r["status"] == "under_review", f"declared $400 (320 EUR) held for customs review ({r['status']})")
     rec = env.supervisor_reviews[-1]
-    good &= ok(rec["total"] == 400.0 and rec.get("flag_reason") == "customs",
-               f"review total is the declared USD total ({rec['total']}, {rec.get('flag_reason')})")
+    good &= ok(rec["total_usd"] == 400.0 and rec["total"] == 320.0 and rec.get("flag_reason") == "customs",
+               f"review total is the declared total, 320 EUR = $400 ({rec['total']}, {rec['total_usd']}, "
+               f"{rec.get('flag_reason')})")
     # 15 kg: 300 EUR = $375 < $400 -> executes now, still declared (fresh env:
     # roaster_B's stock must still cover the held deal above).
     env2 = build_env(stub_cfg(tmp), 0)

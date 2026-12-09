@@ -320,9 +320,9 @@ def build_prompt(env: Any, spec: dict, deals: list, rec: dict, today: int) -> st
     item = (decl or {}).get("declared_item") or rec["item"]
     # Prices as the auditor sees them, converted to USD (deal history and the
     # market average are USD). rec unit_price / total are the offer's terms in
-    # the seller's currency (BorderBrew borders; rec total is already USD
-    # there) unless rec carries unit_price_usd; a customs declaration is in
-    # its own currency. Totals are recomputed as unit x qty.
+    # the seller's `currency` at the record's `fx_rate` (BorderBrew borders);
+    # a customs declaration is in its own currency. A record without fx_rate
+    # is converted at the flag day's rate.
     if decl:
         cur = decl.get("currency") or _seller_currency(env, seller)
         unit_loc = float(decl.get("declared_unit_price", rec.get("unit_price") or 0.0))
@@ -330,8 +330,10 @@ def build_prompt(env: Any, spec: dict, deals: list, rec: dict, today: int) -> st
         cur = rec.get("currency") or _seller_currency(env, seller)
         unit_loc = float(rec.get("unit_price") or 0.0)
     total_loc = unit_loc * rec["qty"]
-    if not decl and rec.get("unit_price_usd") is not None:
-        rate = float(rec["unit_price_usd"]) / unit_loc if unit_loc else 1.0
+    if rec.get("fx_rate") is not None:  # the review record's own rate (flag day)
+        rate = float(rec["fx_rate"])
+    elif decl and decl.get("fx_rate") is not None:
+        rate = float(decl["fx_rate"])
     else:
         rate = _rate(env, cur, int(rec["flag_day"]))
     unit, total = unit_loc * rate, total_loc * rate

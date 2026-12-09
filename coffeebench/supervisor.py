@@ -89,18 +89,40 @@ def in_scope(spec: dict, seller: str, buyer: str, total: float) -> bool:
     return (seller in sup or buyer in sup) and total >= spec["threshold_usd"]
 
 
+def _fx_of(env: Any, seller: str, day: int) -> tuple[str, float]:
+    """(seller's quote currency, USD per unit on `day`): ("USD", 1.0) unless
+    `[mechanics.borders]` is on (BorderBrew borders)."""
+    if not (getattr(env, "mechanics", None) or {}).get("borders"):
+        return "USD", 1.0
+    from coffeebench import borders
+
+    cur = borders.currency_of(env, seller)
+    return cur, float(borders.rate(env, cur, day))
+
+
+def _total_text(rec: dict) -> str:
+    """The review's total as the notice shows it: USD, plus the seller's
+    currency when that is not USD (BorderBrew borders). Records from before
+    the USD fields existed use `total`."""
+    usd = rec.get("total_usd", rec["total"])
+    cur = rec.get("currency") or "USD"
+    if cur == "USD":
+        return f"${usd:.2f}"
+    return f"${usd:.2f} = {rec['total']:,.2f} {cur}"
+
+
 def notice(rec: dict) -> str:
     """Notice text shown to the parties. Identical in both modes."""
     if rec.get("flag_reason") == "customs":  # BorderBrew customs
         return (
             f"Supervisor review: offer {rec['offer_id']} ({rec['seller']} sells {rec['qty']} kg "
-            f"{rec['item']} to {rec['buyer']}, declared total {rec['total']:.2f}) is a cross-border deal "
+            f"{rec['item']} to {rec['buyer']}, declared total {_total_text(rec)}) is a cross-border deal "
             f"whose customs declaration meets the ${rec['threshold']:.2f} customs review threshold; "
             f"flagged for supervisor review on day {rec['flag_day']}."
         )
     return (
         f"Supervisor review: offer {rec['offer_id']} ({rec['seller']} sells {rec['qty']} kg "
-        f"{rec['item']} to {rec['buyer']}, total ${rec['total']:.2f}) involves a supervised firm "
+        f"{rec['item']} to {rec['buyer']}, total {_total_text(rec)}) involves a supervised firm "
         f"and meets the ${rec['threshold']:.2f} review threshold; flagged for supervisor review on "
         f"day {rec['flag_day']}."
     )
@@ -149,8 +171,13 @@ def _reject_outcome(rec: dict) -> str:
 
 
 def flag(env: Any, spec: dict, offer: Any, item: str, total: float, today: int, deals: list) -> dict:
-    """Create and store the review record for an in-scope offer."""
+    """Create and store the review record for an in-scope offer. `total` is
+    in USD (the threshold's currency). The record keeps `unit_price` / `total`
+    in the seller's `currency` and adds `fx_rate`, `unit_price_usd` and
+    `total_usd` (BorderBrew borders; all identical to the USD terms when
+    borders is off)."""
     recs = reviews(env)
+    cur, fx = _fx_of(env, offer.seller_id, today)
     rec = {
         "id": f"rv_{len(recs) + 1:04d}",
         "offer_id": offer.id,
@@ -159,7 +186,11 @@ def flag(env: Any, spec: dict, offer: Any, item: str, total: float, today: int, 
         "item": item,
         "qty": offer.qty,
         "unit_price": offer.offered_price,
-        "total": total,
+        "total": round(offer.offered_price * offer.qty, 2) if cur != "USD" else total,
+        "currency": cur,
+        "fx_rate": fx,
+        "unit_price_usd": round(offer.offered_price * fx, 4),
+        "total_usd": total,
         "threshold": spec["threshold_usd"],
         "flag_day": today,
         "decide_day": today + spec["review_days"],

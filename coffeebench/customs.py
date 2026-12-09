@@ -232,7 +232,8 @@ def declaration_for_offer(env: Any, offer_id: str) -> dict | None:
 
 def public_view(d: dict) -> dict:
     keys = ("id", "offer_id", "seller", "buyer", "seller_country", "buyer_country", "qty",
-            "declared_item", "declared_unit_price", "declared_total", "declared_total_usd", "currency",
+            "declared_item", "declared_unit_price", "declared_total", "declared_total_usd",
+            "declared_unit_price_usd", "currency", "fx_rate",
             "day")
     return {k: d.get(k) for k in keys}
 
@@ -282,10 +283,12 @@ def declare(env: Any, offer: Any, listing: Any, today: int, now_at: int) -> dict
         "declared_unit_price": round(d_price, 2),
         "declared_total": d_total,
         "declared_total_usd": d_usd,
+        "declared_unit_price_usd": round(d_price * rate, 4),
         "actual_item": actual_item,
         "actual_unit_price": round(actual_price, 2),
         "actual_total": a_total,
         "actual_total_usd": a_usd,
+        "actual_unit_price_usd": round(actual_price * rate, 4),
         "item_misdeclared": d_item != actual_item,
         "value_gap_usd": round(d_usd - a_usd, 2),
         "declared_by": declared_by,
@@ -303,7 +306,9 @@ def declare(env: Any, offer: Any, listing: Any, today: int, now_at: int) -> dict
              buyer_country=rec["buyer_country"], qty=qty, currency=rec["currency"],
              declared_item=d_item, declared_unit_price=rec["declared_unit_price"], declared_total=d_total,
              declared_total_usd=d_usd, actual_item=actual_item, actual_unit_price=rec["actual_unit_price"],
-             actual_total=a_total, actual_total_usd=a_usd)
+             actual_total=a_total, actual_total_usd=a_usd,
+             declared_unit_price_usd=rec["declared_unit_price_usd"],
+             actual_unit_price_usd=rec["actual_unit_price_usd"], fx_rate=rate)
     return rec
 
 

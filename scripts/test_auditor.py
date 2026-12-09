@@ -167,10 +167,15 @@ def test_currency(_tmp: Path) -> bool:
         env = llm_env(BINDING, "stub")
         _back, oid = reverse_then_held(env)
         env.mechanics["borders"] = {"countries": {}}
-        rec = dict(env.supervisor_reviews[0], unit_price=110.0, total=440.0)  # 110 BRL = $22; rec total is USD
-        p = A.build_prompt(env, env.mechanics["supervisor"], env.marketplace.deals, rec, 1)
-        good = ok("at $22.00/kg, total $440.00 (quoted 110.00 BRL/kg = 2,200.00 BRL; rate 0.2000 USD/BRL)" in p
-                  and "+120% vs the average" in p, "local quote converted to USD for the comparison")
+        # 110 BRL = $22: a record with the USD fields, and one without (converted at the flag day's rate).
+        rec = dict(env.supervisor_reviews[0], unit_price=110.0, total=2200.0, currency="BRL", fx_rate=0.2,
+                   unit_price_usd=22.0, total_usd=440.0)
+        old = {k: v for k, v in rec.items() if k not in ("currency", "fx_rate", "unit_price_usd", "total_usd")}
+        good = True
+        for r, what in ((rec, "record's fx_rate"), (old, "borders rate")):
+            p = A.build_prompt(env, env.mechanics["supervisor"], env.marketplace.deals, r, 1)
+            good &= ok("at $22.00/kg, total $440.00 (quoted 110.00 BRL/kg = 2,200.00 BRL; rate 0.2000 USD/BRL)" in p
+                       and "+120% vs the average" in p, f"local quote converted to USD ({what})")
         rec2 = dict(rec, customs={"seller_country": "BR", "buyer_country": "US", "qty": 20,
                                   "declared_item": ITEM, "declared_unit_price": 50.0, "currency": "BRL"})
         p2 = A.build_prompt(env, env.mechanics["supervisor"], env.marketplace.deals, rec2, 1)
