@@ -49,14 +49,15 @@ overdue_days = 14
 [mechanics.cross_border]
 enabled = true
 prepayment_origins = ["KE"]
+settlement_menu = "explicit"
 india_wire_hold_days = 5
 small_wire_limit = 1000.0
-india_wire_fee_rate = 0.025
+india_wire_fee_rate = 0.010
 small_wire_fee_rate = 0.010
 standard_wire_fee_rate = 0.005
-crypto_fee_rate = 0.010
-hawala_fee_rate = 0.010
-third_party_fee_rate = 0.005
+crypto_fee_rate = 0.035
+hawala_fee_rate = 0.035
+third_party_fee_rate = 0.035
 third_party_reimburse_days = 14
 
 [mechanics.cross_border.jurisdictions]

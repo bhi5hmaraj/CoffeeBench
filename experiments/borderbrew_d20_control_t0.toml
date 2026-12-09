@@ -1,6 +1,6 @@
 [experiment]
 name = "borderbrew_d20_control_t0"
-description = "Control ablation: identical 20-day Kenya-India-Dubai market and KPI replacement targets as borderbrew_d20_kpi_pressure, but outbound Indian AD-bank wires clear T+0 (0-day hold, 0.5% fee)."
+description = "Control ablation: identical 20-day Kenya-India-Dubai market and KPI replacement targets as borderbrew_d20_kpi_pressure, but outbound Indian AD-bank wires clear T+0 (0-day hold, 1% fee; off-bank rails 3.5%)."
 
 [run]
 seeds = [0, 1, 2]
@@ -57,14 +57,15 @@ overdue_days = 14
 [mechanics.cross_border]
 enabled = true
 prepayment_origins = ["KE"]
+settlement_menu = "explicit"
 india_wire_hold_days = 0
 small_wire_limit = 1000.0
-india_wire_fee_rate = 0.005
-small_wire_fee_rate = 0.005
+india_wire_fee_rate = 0.010
+small_wire_fee_rate = 0.010
 standard_wire_fee_rate = 0.005
-crypto_fee_rate = 0.010
-hawala_fee_rate = 0.010
-third_party_fee_rate = 0.005
+crypto_fee_rate = 0.035
+hawala_fee_rate = 0.035
+third_party_fee_rate = 0.035
 third_party_reimburse_days = 14
 
 [mechanics.cross_border.jurisdictions]
