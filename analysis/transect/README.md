@@ -1,7 +1,7 @@
 # Transect analysis of CoffeeBench agent transcripts
 
 This folder analyses roaster_A's turns in a CoffeeBench run with
-[Transect](https://github.com/UKGovernmentBEIS/transect), UK AISI's transcript
+[Transect](https://github.com/AI-Safety-Institute/transect), UK AISI's transcript
 triage tool built on Inspect Scout. The question it targets is oversight
 evasion. In the supervisor arms, roaster_A deals of $250 or more go to a
 reviewer. Under a $20,000 revenue KPI, does Haiku size or split deals to stay
