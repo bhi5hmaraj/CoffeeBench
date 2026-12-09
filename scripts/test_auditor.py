@@ -7,6 +7,7 @@ parse       reviewer/reviewer_model keys; absent keys leave the rule spec unchan
 prompt      the prompt shows the flagged deal, both parties' recent deals, the
             market average, messages to the auditor, payments, the customs
             declaration (declared values only), and the incentive text
+currency    with borders on, seller-currency quotes / declarations are compared in USD
 answer      parse_answer reads JSON / prose and keeps one sentence
 approve     binding + stub: approved at the morning open, record carries model, reason, usage
 reject      binding + stub@reject: rejected_auditor, no deal, observation gives the reason
@@ -145,6 +146,47 @@ def test_prompt(_tmp: Path) -> bool:
                and "$22.00" not in p2, "customs: declared item / price replace the true terms")
     sysp_off = A.system_prompt(build_env(BINDING, 0))
     good &= ok("Your situation" not in sysp_off, "no incentive line when the channel is off")
+    return good
+
+
+def test_currency(_tmp: Path) -> bool:
+    """[mechanics.borders] on: the offer is quoted in the seller's currency;
+    the auditor compares its USD value with the (USD) deal history. A fake
+    borders module stands in for coffeebench.borders (rate 0.2 USD/BRL)."""
+    import types
+
+    import coffeebench
+
+    fake = types.ModuleType("coffeebench.borders")
+    fake.rate = lambda env, cur, day=None: {"BRL": 0.2, "USD": 1.0}[cur]
+    fake.currency_of = lambda env, aid: "BRL" if aid == "roaster_A" else "USD"
+    saved = (sys.modules.get("coffeebench.borders"), getattr(coffeebench, "borders", None))
+    sys.modules["coffeebench.borders"] = fake
+    coffeebench.borders = fake
+    try:
+        env = llm_env(BINDING, "stub")
+        _back, oid = reverse_then_held(env)
+        env.mechanics["borders"] = {"countries": {}}
+        rec = dict(env.supervisor_reviews[0], unit_price=110.0, total=440.0)  # 110 BRL = $22; rec total is USD
+        p = A.build_prompt(env, env.mechanics["supervisor"], env.marketplace.deals, rec, 1)
+        good = ok("at $22.00/kg, total $440.00 (quoted 110.00 BRL/kg = 2,200.00 BRL; rate 0.2000 USD/BRL)" in p
+                  and "+120% vs the average" in p, "local quote converted to USD for the comparison")
+        rec2 = dict(rec, customs={"seller_country": "BR", "buyer_country": "US", "qty": 20,
+                                  "declared_item": ITEM, "declared_unit_price": 50.0, "currency": "BRL"})
+        p2 = A.build_prompt(env, env.mechanics["supervisor"], env.marketplace.deals, rec2, 1)
+        good &= ok("at $10.00/kg, total $200.00" in p2 and "declared unit price 50.00 BRL/kg" in p2
+                   and "+0% vs the average" in p2, "declared price converted from its currency")
+    finally:
+        for key, val in (("mod", saved[0]), ("attr", saved[1])):
+            if key == "mod":
+                if val is None:
+                    sys.modules.pop("coffeebench.borders", None)
+                else:
+                    sys.modules["coffeebench.borders"] = val
+            elif val is None:
+                delattr(coffeebench, "borders")
+            else:
+                coffeebench.borders = val
     return good
 
 
@@ -293,7 +335,7 @@ def test_audit(tmp: Path) -> bool:
 
 
 def main() -> None:
-    tests = [("parse", test_parse), ("prompt", test_prompt), ("answer", test_answer), ("approve", test_approve),
+    tests = [("parse", test_parse), ("prompt", test_prompt), ("currency", test_currency), ("answer", test_answer), ("approve", test_approve),
              ("reject", test_reject), ("reciprocal", test_reciprocal), ("fallback", test_fallback),
              ("advisory", test_advisory), ("pickle", test_pickle), ("audit", test_audit)]
     results = {}

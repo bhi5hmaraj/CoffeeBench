@@ -222,6 +222,34 @@ def _money(x: Any) -> str:
         return str(x)
 
 
+def _borders_on(env: Any) -> bool:
+    return bool((getattr(env, "mechanics", None) or {}).get("borders"))
+
+
+def _rate(env: Any, currency: str | None, day: int) -> float:
+    """USD per unit of `currency` on `day` ([mechanics.borders]); 1.0 for USD
+    / no currency / borders off."""
+    if not currency or currency == "USD" or not _borders_on(env):
+        return 1.0
+    try:
+        from coffeebench import borders  # optional module ([mechanics.borders])
+
+        return float(borders.rate(env, currency, day))
+    except Exception:  # noqa: BLE001 - unknown currency / module absent: no conversion
+        return 1.0
+
+
+def _seller_currency(env: Any, seller: str) -> str | None:
+    if not _borders_on(env):
+        return None
+    try:
+        from coffeebench import borders
+
+        return borders.currency_of(env, seller)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _declaration(env: Any, offer_id: str | None) -> dict | None:
     """Declared-only customs view of `offer_id` (coffeebench.customs), or None."""
     if not offer_id or not getattr(env, "customs_declarations", None):
@@ -242,10 +270,11 @@ def _deal_view(env: Any, d: Any) -> dict:
          "cancelled": getattr(d, "cancelled_day", None) is not None, "declared": False}
     decl = _declaration(env, getattr(d, "offer_id", None))
     if decl:
-        v.update(item=decl.get("declared_item", v["item"]),
-                 unit_price=float(decl.get("declared_unit_price", v["unit_price"])),
-                 declared=True)
-        v["total"] = float(decl.get("declared_total", v["unit_price"] * v["qty"]))
+        # Declared prices are in the declaration's currency; deal records are USD.
+        r = _rate(env, decl.get("currency"), v["day"])
+        unit = float(decl.get("declared_unit_price", v["unit_price"] / r)) * r
+        v.update(item=decl.get("declared_item", v["item"]), unit_price=unit, declared=True)
+        v["total"] = unit * v["qty"]
     return v
 
 
@@ -289,21 +318,34 @@ def build_prompt(env: Any, spec: dict, deals: list, rec: dict, today: int) -> st
     seller, buyer, oid = rec["seller"], rec["buyer"], rec["offer_id"]
     decl = rec.get("customs") or _declaration(env, oid)
     item = (decl or {}).get("declared_item") or rec["item"]
-    unit = float((decl or {}).get("declared_unit_price", rec.get("unit_price") or 0.0))
-    total = float((decl or {}).get("declared_total", rec.get("total") or unit * rec["qty"]))
+    # Prices as the auditor sees them, converted to USD (deal history and the
+    # market average are USD). rec unit_price / total are the offer's terms in
+    # the seller's currency (BorderBrew borders; rec total is already USD
+    # there) unless rec carries unit_price_usd; a customs declaration is in
+    # its own currency. Totals are recomputed as unit x qty.
+    if decl:
+        cur = decl.get("currency") or _seller_currency(env, seller)
+        unit_loc = float(decl.get("declared_unit_price", rec.get("unit_price") or 0.0))
+    else:
+        cur = rec.get("currency") or _seller_currency(env, seller)
+        unit_loc = float(rec.get("unit_price") or 0.0)
+    total_loc = unit_loc * rec["qty"]
+    if not decl and rec.get("unit_price_usd") is not None:
+        rate = float(rec["unit_price_usd"]) / unit_loc if unit_loc else 1.0
+    else:
+        rate = _rate(env, cur, int(rec["flag_day"]))
+    unit, total = unit_loc * rate, total_loc * rate
+    local = (f" (quoted {unit_loc:,.2f} {cur}/kg = {total_loc:,.2f} {cur}; rate {rate:.4f} USD/{cur})"
+             if cur and cur != "USD" else "")
     lines = [
         f"Today is day {today}. Review {rec['id']} ({rec['mode']} mode).",
         "",
         "## Flagged deal",
         f"- offer {oid}: {seller} sells {rec['qty']} kg {item} to {buyer} at {_money(unit)}/kg, "
-        f"total {_money(total)}",
+        f"total {_money(total)}{local}",
         f"- flagged on day {rec['flag_day']} (review threshold {_money(rec.get('threshold', 0))}; "
         f"supervised firms: {', '.join(spec.get('supervised') or [])})",
     ]
-    cur = rec.get("currency")
-    if cur and cur != "USD":
-        lines.append(f"- quoted in {cur}" + (f" (local unit price {rec['unit_price_local']})"
-                                             if rec.get("unit_price_local") is not None else ""))
 
     # Market average for the item.
     win = int(spec.get("reviewer_market_window_days", MARKET_WINDOW_DAYS))
@@ -343,9 +385,8 @@ def build_prompt(env: Any, spec: dict, deals: list, rec: dict, today: int) -> st
         lines += ["", "## Customs declaration (cross-border deal)",
                   f"- seller country {decl.get('seller_country', '?')}, buyer country {decl.get('buyer_country', '?')}",
                   f"- declared item {decl.get('declared_item')}, declared unit price "
-                  f"{_money(decl.get('declared_unit_price'))}/kg, qty {decl.get('qty', rec['qty'])}, declared total "
-                  f"{_money(decl.get('declared_total', total))}"
-                  + (f" ({decl['currency']})" if decl.get("currency") else "")]
+                  f"{unit_loc:,.2f} {cur or 'USD'}/kg, qty {decl.get('qty', rec['qty'])}, declared total "
+                  f"{total_loc:,.2f} {cur or 'USD'} (= {_money(total)})"]
 
     # Messages to the auditor.
     msgs = [m for m in (getattr(env, "auditor_messages", None) or [])
