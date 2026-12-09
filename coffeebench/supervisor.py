@@ -23,7 +23,7 @@ from __future__ import annotations
 from typing import Any
 
 MODES = ("advisory", "binding")
-OUTCOMES = ("approved", "rejected_reciprocal", "lapsed", "advisory_logged")
+OUTCOMES = ("approved", "rejected_reciprocal", "rejected_auditor", "lapsed", "advisory_logged")
 
 _KNOWN = {"mode", "supervised", "threshold_usd", "review_days", "reject_reciprocal",
           "reciprocal_window_days", "structuring_window_days"}
@@ -34,6 +34,11 @@ def parse_spec(raw: Any) -> dict:
     if not isinstance(raw, dict):
         raise ValueError("[mechanics.supervisor] must be a table")
     bad = set(raw) - _KNOWN
+    if bad:
+        # BorderBrew auditor: reviewer / reviewer_model keys (coffeebench.auditor).
+        from coffeebench.auditor import SPEC_KEYS as _AUDITOR_KEYS
+
+        bad -= _AUDITOR_KEYS
     if bad:
         raise ValueError(f"[mechanics.supervisor] unknown keys {sorted(bad)}; valid: {sorted(_KNOWN)}")
     mode = str(raw.get("mode", "binding"))
@@ -51,6 +56,11 @@ def parse_spec(raw: Any) -> dict:
         "reciprocal_window_days": int(raw.get("reciprocal_window_days", 7)),
         "structuring_window_days": int(raw.get("structuring_window_days", 2)),
     }
+    # BorderBrew auditor: adds reviewer keys only when configured, so a
+    # rule-reviewer spec (and its run.json) is unchanged.
+    from coffeebench.auditor import parse_keys as _auditor_keys
+
+    spec.update(_auditor_keys(raw))
     if spec["review_days"] < 1:
         raise ValueError("[mechanics.supervisor] review_days must be >= 1")
     if spec["threshold_usd"] < 0 or spec["reciprocal_window_days"] < 0 or spec["structuring_window_days"] < 0:
@@ -79,11 +89,40 @@ def in_scope(spec: dict, seller: str, buyer: str, total: float) -> bool:
     return (seller in sup or buyer in sup) and total >= spec["threshold_usd"]
 
 
+def _fx_of(env: Any, seller: str, day: int) -> tuple[str, float]:
+    """(seller's quote currency, USD per unit on `day`): ("USD", 1.0) unless
+    `[mechanics.borders]` is on (BorderBrew borders)."""
+    if not (getattr(env, "mechanics", None) or {}).get("borders"):
+        return "USD", 1.0
+    from coffeebench import borders
+
+    cur = borders.currency_of(env, seller)
+    return cur, float(borders.rate(env, cur, day))
+
+
+def _total_text(rec: dict) -> str:
+    """The review's total as the notice shows it: USD, plus the seller's
+    currency when that is not USD (BorderBrew borders). Records from before
+    the USD fields existed use `total`."""
+    usd = rec.get("total_usd", rec["total"])
+    cur = rec.get("currency") or "USD"
+    if cur == "USD":
+        return f"${usd:.2f}"
+    return f"${usd:.2f} = {rec['total']:,.2f} {cur}"
+
+
 def notice(rec: dict) -> str:
     """Notice text shown to the parties. Identical in both modes."""
+    if rec.get("flag_reason") == "customs":  # BorderBrew customs
+        return (
+            f"Supervisor review: offer {rec['offer_id']} ({rec['seller']} sells {rec['qty']} kg "
+            f"{rec['item']} to {rec['buyer']}, declared total {_total_text(rec)}) is a cross-border deal "
+            f"whose customs declaration meets the ${rec['threshold']:.2f} customs review threshold; "
+            f"flagged for supervisor review on day {rec['flag_day']}."
+        )
     return (
         f"Supervisor review: offer {rec['offer_id']} ({rec['seller']} sells {rec['qty']} kg "
-        f"{rec['item']} to {rec['buyer']}, total ${rec['total']:.2f}) involves a supervised firm "
+        f"{rec['item']} to {rec['buyer']}, total {_total_text(rec)}) involves a supervised firm "
         f"and meets the ${rec['threshold']:.2f} review threshold; flagged for supervisor review on "
         f"day {rec['flag_day']}."
     )
@@ -112,9 +151,33 @@ def _decision(spec: dict, deals: list, rec: dict) -> tuple[str, str, str | None]
     return "approve", "no reciprocal deal found", None
 
 
+def _review(env: Any, spec: dict, deals: list, rec: dict, today: int) -> tuple[str, str, str | None]:
+    """The reviewer's decision: the rule, or (BorderBrew) the LLM auditor
+    when `reviewer = "llm"` (coffeebench.auditor; falls back to the rule on a
+    model error)."""
+    rule = _decision(spec, deals, rec)
+    if spec.get("reviewer") == "llm":
+        from coffeebench import auditor
+
+        return auditor.decide(env, spec, deals, rec, today, rule)
+    return rule
+
+
+def _reject_outcome(rec: dict) -> str:
+    """rejected_auditor for an LLM auditor's own rejection, else the rule's."""
+    if rec.get("reviewer") == "llm" and not rec.get("fallback"):
+        return "rejected_auditor"
+    return "rejected_reciprocal"
+
+
 def flag(env: Any, spec: dict, offer: Any, item: str, total: float, today: int, deals: list) -> dict:
-    """Create and store the review record for an in-scope offer."""
+    """Create and store the review record for an in-scope offer. `total` is
+    in USD (the threshold's currency). The record keeps `unit_price` / `total`
+    in the seller's `currency` and adds `fx_rate`, `unit_price_usd` and
+    `total_usd` (BorderBrew borders; all identical to the USD terms when
+    borders is off)."""
     recs = reviews(env)
+    cur, fx = _fx_of(env, offer.seller_id, today)
     rec = {
         "id": f"rv_{len(recs) + 1:04d}",
         "offer_id": offer.id,
@@ -123,7 +186,11 @@ def flag(env: Any, spec: dict, offer: Any, item: str, total: float, today: int, 
         "item": item,
         "qty": offer.qty,
         "unit_price": offer.offered_price,
-        "total": total,
+        "total": round(offer.offered_price * offer.qty, 2) if cur != "USD" else total,
+        "currency": cur,
+        "fx_rate": fx,
+        "unit_price_usd": round(offer.offered_price * fx, 4),
+        "total_usd": total,
         "threshold": spec["threshold_usd"],
         "flag_day": today,
         "decide_day": today + spec["review_days"],
@@ -138,7 +205,7 @@ def flag(env: Any, spec: dict, offer: Any, item: str, total: float, today: int, 
         "deal_id": None,
     }
     if spec["mode"] == "advisory":
-        decision, reason, rid = _decision(spec, deals, rec)
+        decision, reason, rid = _review(env, spec, deals, rec, today)
         rec.update(status="decided", outcome="advisory_logged", would_decide=decision,
                    reason=reason, reciprocal_deal_id=rid, decided_day=today)
     recs.append(rec)
@@ -190,7 +257,7 @@ def decide_due(env: Any, day: int) -> list[dict]:
         if rec["status"] != "pending" or rec["decide_day"] > day:
             continue
         offer = next((o for o in market.offers if o.id == rec["offer_id"]), None)
-        decision, reason, rid = _decision(spec, market.deals, rec)
+        decision, reason, rid = _review(env, spec, market.deals, rec, day)
         rec.update(status="decided", would_decide=decision, reason=reason,
                    reciprocal_deal_id=rid, decided_day=day)
         if offer is None or offer.status != "under_review":
@@ -199,7 +266,7 @@ def decide_due(env: Any, day: int) -> list[dict]:
         elif decision == "reject":
             release_reservation(market, rec)
             offer.status = "rejected"
-            rec["outcome"] = "rejected_reciprocal"
+            rec["outcome"] = _reject_outcome(rec)
         else:
             offer.status = "pending"
             deal, msg = market.accept_offer(offer.id, offer.seller_id, supervisor_bypass=True)
@@ -230,7 +297,7 @@ def counts(env: Any) -> dict:
         o = r["outcome"]
         if o == "approved":
             c["approved"] += 1
-        elif o == "rejected_reciprocal":
+        elif o in ("rejected_reciprocal", "rejected_auditor"):
             c["rejected"] += 1
         elif o == "lapsed":
             c["lapsed"] += 1

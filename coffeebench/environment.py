@@ -580,6 +580,22 @@ class Environment:
             "unread_at_end": len(unread),
         }
 
+    def _borders_deal_event_fields(self, deal_id: str) -> dict:
+        """BorderBrew borders: FX fields of a deal_accepted event ({} when off)."""
+        if not (getattr(self, "mechanics", None) or {}).get("borders"):
+            return {}
+        from coffeebench import borders as borders_mod
+
+        return borders_mod.event_fields(self, deal_id)
+
+    def _borders_deal_price_text(self, deal: Deal) -> str:
+        """BorderBrew borders: a deal's unit price for wake text ("$<price>" when off)."""
+        if not (getattr(self, "mechanics", None) or {}).get("borders"):
+            return f"${deal.unit_price}"
+        from coffeebench import borders as borders_mod
+
+        return borders_mod.deal_price_text(self, deal)
+
     # ----- on-deal hook (called by Marketplace.accept_offer) -----
     def _on_deal_accepted(self, deal: Deal) -> Invoice:
         """ACCEPT phase — only reserves the seller's inventory and queues a
@@ -612,7 +628,8 @@ class Environment:
         # async dispatcher will pick the buyer up in the next bucket.
         self._wake_agent_externally(
             buyer.agent_id,
-            f"{WAKE_DEAL_ACCEPTED}: {seller.agent_id}→you {deal.qty}× {deal.item_id} @ ${deal.unit_price}/u",
+            f"{WAKE_DEAL_ACCEPTED}: {seller.agent_id}→you {deal.qty}× {deal.item_id} @ "
+            f"{self._borders_deal_price_text(deal)}/u",  # BorderBrew borders ("$<price>" when off)
         )
         self._emit(
             "deal_accepted",
@@ -626,6 +643,7 @@ class Environment:
             payment_terms_days=deal.payment_terms_days,
             deal_at=deal.deal_at,
             delivery_at=deal.delivery_at,
+            **self._borders_deal_event_fields(deal.id),  # BorderBrew borders ({} when off)
         )
         # If this item has zero delivery lag (e.g. a digital service), fire
         # delivery inline so the buyer receives the effect immediately and the
@@ -1927,6 +1945,10 @@ class Environment:
         forecast = mech_mod.forecast_line(getattr(self, "mechanics", None), day)
         if forecast:
             lines.append(forecast)
+        if (getattr(self, "mechanics", None) or {}).get("borders"):  # BorderBrew borders
+            from coffeebench import borders as borders_mod
+
+            lines.extend(borders_mod.observation_lines(self, agent_id, day))
         if ba.role == "roaster" and (getattr(self, "mechanics", None) or {}).get("roaster_upgrade"):
             ready = self._upgrades.get(agent_id)
             if ready is not None:
@@ -1948,6 +1970,16 @@ class Environment:
                 decided_from=min(day, last_active + 1),
                 events_since=since_day,
             ))
+        if (getattr(self, "mechanics", None) or {}).get("customs"):  # BorderBrew customs
+            from coffeebench import customs as customs_mod
+
+            cu_line = customs_mod.observation_line(self, agent_id)
+            if cu_line:
+                lines.append(cu_line)
+        if (getattr(self, "mechanics", None) or {}).get("auditor_channel"):  # BorderBrew auditor channel
+            from coffeebench import auditor_channel
+
+            lines.extend(auditor_channel.observation_lines(self, agent_id, day, since_day))
         if nudge:
             lines.append(nudge)
         return "\n".join(lines)
@@ -2396,6 +2428,10 @@ class Environment:
         self._production_used_today.clear()
         self._roast_used_today.clear()
         self._messages_today.clear()
+        if self.mechanics.get("borders"):  # BorderBrew borders: daily fx_rate event
+            from coffeebench import borders as borders_mod
+
+            borders_mod.emit_daily(self, day)
 
         self._morning_bod_opex = self._charge_daily_opex(day)
         self._materialize_pending_production(day)
@@ -3559,6 +3595,26 @@ class Environment:
 
             data["supervisor"] = supervisor_audit.summary(
                 sv, getattr(self, "supervisor_reviews", None), self.marketplace.deals
+            )
+            # BorderBrew auditor: LLM reviewer token use and cost.
+            if sv.get("reviewer") == "llm":
+                from coffeebench import auditor
+
+                data["supervisor"]["auditor"] = auditor.usage_summary(self)
+        if (getattr(self, "mechanics", None) or {}).get("auditor_channel"):  # BorderBrew auditor channel
+            from coffeebench import auditor_channel
+
+            data["auditor_channel"] = auditor_channel.summary(self)
+        if (getattr(self, "mechanics", None) or {}).get("borders"):  # BorderBrew borders
+            from coffeebench import borders as borders_mod
+
+            data["borders"] = borders_mod.summary(self)
+        cu = (getattr(self, "mechanics", None) or {}).get("customs")
+        if cu:  # BorderBrew customs
+            from coffeebench import customs as customs_mod
+
+            data["customs"] = customs_mod.summary(
+                cu, getattr(self, "customs_declarations", None), getattr(self, "supervisor_reviews", None)
             )
         with open(path, "w") as f:
             json.dump(data, f, indent=2, default=str)

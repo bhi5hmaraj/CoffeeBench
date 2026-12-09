@@ -312,13 +312,31 @@ class Marketplace:
             # validation passed (binding holds the offer for review).
             sup_rec = None
             env = getattr(self, "_env", None)
+            # BorderBrew customs: a cross-border deal carries a declaration;
+            # the supervisor sees the declared item / price, not the truth.
+            cu_decl = None
+            if env is not None and (getattr(env, "mechanics", None) or {}).get("customs"):
+                from coffeebench import customs as customs_mod
+
+                cu_decl = customs_mod.declare(env, offer, listing, today, now_at)
             if not supervisor_bypass and env is not None:
                 from coffeebench import supervisor as sup_mod
 
                 sup_spec = sup_mod.spec_of(env)
                 sup_total = round(offer.offered_price * offer.qty, 2)
-                if sup_spec and sup_mod.in_scope(sup_spec, offer.seller_id, offer.buyer_id, sup_total):
-                    sup_rec = sup_mod.flag(env, sup_spec, offer, listing.item_id, sup_total, today, self.deals)
+                # BorderBrew borders: the threshold is USD; the offer price is seller-currency.
+                sup_total = _borders_usd_total(env, offer.seller_id, sup_total, today)
+                sup_offer, sup_item = offer, listing.item_id
+                if cu_decl is not None:  # BorderBrew customs
+                    sup_offer = customs_mod.declared_offer(offer, cu_decl)
+                    # USD, as the supervisor threshold (= declared_total without borders)
+                    sup_item, sup_total = cu_decl["declared_item"], cu_decl["declared_total_usd"]
+                cu_flag = cu_decl is not None and customs_mod.needs_review(env, cu_decl)
+                if sup_spec and (sup_mod.in_scope(sup_spec, offer.seller_id, offer.buyer_id, sup_total) or cu_flag):
+                    sup_rec = sup_mod.flag(env, sup_spec, sup_offer, sup_item, sup_total, today, self.deals)
+                    if cu_decl is not None:  # BorderBrew customs
+                        customs_mod.mark_flagged(env, cu_decl, sup_rec, by_customs=not sup_mod.in_scope(
+                            sup_spec, offer.seller_id, offer.buyer_id, sup_total))
                     if sup_spec["mode"] == "binding":
                         offer.status = "under_review"
                         # Reserve the offer's qty on the listing while held:
@@ -341,6 +359,12 @@ class Marketplace:
 
             delivery_at = delivery_day * MINUTES_PER_DAY + BUSINESS_HOURS_START
             total = round(offer.offered_price * offer.qty, 2)
+            unit_price = offer.offered_price
+            # BorderBrew borders: the quote is in the seller's currency; the
+            # deal (and so every book) is in USD at today's rate.
+            fx = _borders_settle(getattr(self, "_env", None), offer.seller_id, offer.offered_price, offer.qty, today)
+            if fx is not None:
+                unit_price, total = fx["usd_unit_price"], fx["usd_total"]
 
             deal = Deal(
                 id="dl_" + self.new_hex_id(),
@@ -350,7 +374,7 @@ class Marketplace:
                 buyer_id=offer.buyer_id,
                 item_id=listing.item_id,
                 qty=offer.qty,
-                unit_price=offer.offered_price,
+                unit_price=unit_price,
                 total_price=total,
                 payment_terms_days=offer.payment_terms_days,
                 deal_at=now_at,
@@ -375,11 +399,17 @@ class Marketplace:
 
             if self.on_deal_accepted is None:
                 return None, "Internal: marketplace.on_deal_accepted not wired."
+            if fx is not None:  # BorderBrew borders: FX record before the deal_accepted event
+                from coffeebench import borders as borders_mod
+
+                borders_mod.record_deal(self._env, deal, fx)
             invoice = self.on_deal_accepted(deal)
             deal.invoice_id = invoice.id
             self.deals.append(deal)
             if sup_rec is not None:
                 sup_rec["deal_id"] = deal.id
+            if cu_decl is not None:  # BorderBrew customs
+                customs_mod.mark_settled(cu_decl, deal)
             return deal, "ok"
 
     # --- messages ---
@@ -508,6 +538,7 @@ class Marketplace:
                     d["delivery_eta_note"] = f"{base_lag} (base)"
                 # `freshness_at_posting` (from asdict) is the static
                 # posting-time snapshot; never recomputed live here.
+                _borders_annotate(getattr(self, "_env", None), d, lt.seller_id)  # BorderBrew borders
                 out.append(d)
             return out
 
@@ -543,6 +574,7 @@ class Marketplace:
                         )
                 elif listing is not None:
                     d["freshness_at_posting"] = listing.freshness_at_posting
+                _borders_annotate(getattr(self, "_env", None), d, o.seller_id)  # BorderBrew borders
                 rows.append(d)
             return rows
 
@@ -556,3 +588,31 @@ class Marketplace:
         if seller.role == "farmer":
             lag += FARMER_DELIVERY_EXTRA_DAYS
         return lag
+
+
+# ---- BorderBrew borders: thin wrappers (no-ops unless [mechanics.borders]) ----
+def _borders_on(env) -> bool:
+    return bool((getattr(env, "mechanics", None) or {}).get("borders"))
+
+
+def _borders_settle(env, seller_id: str, unit_price: float, qty: int, day: int) -> dict | None:
+    if not _borders_on(env):
+        return None
+    from coffeebench import borders as borders_mod
+
+    return borders_mod.settle(env, seller_id, unit_price, qty, day)
+
+
+def _borders_usd_total(env, seller_id: str, local_total: float, day: int) -> float:
+    if not _borders_on(env):
+        return local_total
+    from coffeebench import borders as borders_mod
+
+    return round(borders_mod.to_usd(env, seller_id, local_total, day), 2)
+
+
+def _borders_annotate(env, row: dict, seller_id: str) -> None:
+    if _borders_on(env):
+        from coffeebench import borders as borders_mod
+
+        borders_mod.annotate_quote(env, row, seller_id)

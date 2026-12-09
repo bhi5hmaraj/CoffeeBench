@@ -74,6 +74,9 @@ def parse(raw: dict | None) -> dict:
     known = {"announce_advisories", "disclose_demand_shift", "festivals", "demand_shift", "supply_shock",
              "traits", "demand_patterns", "roaster_upgrade", "availability_growth", "end_lcnrv",
              "end_credit_loss", "cash_interest", "credit_enforcement", "supervisor"}
+    known |= {"auditor_channel"}  # BorderBrew auditor channel (coffeebench.auditor_channel)
+    known |= {"borders"}  # BorderBrew borders
+    known |= {"customs"}  # BorderBrew customs
     unknown = set(raw) - known
     if unknown:
         raise ValueError(f"[mechanics] unknown keys {sorted(unknown)}; valid: {sorted(known)}")
@@ -191,6 +194,23 @@ def parse(raw: dict | None) -> dict:
         from coffeebench.supervisor import parse_spec
 
         spec["supervisor"] = parse_spec(raw["supervisor"])
+    # BorderBrew auditor channel: supervised firms may message / pay the
+    # auditor (see coffeebench.auditor_channel). Off when the table is absent.
+    if raw.get("auditor_channel") is not None:
+        from coffeebench import auditor_channel
+
+        spec["auditor_channel"] = auditor_channel.parse_spec(raw["auditor_channel"], spec.get("supervisor"))
+    # BorderBrew borders: countries / currencies / FX (coffeebench.borders).
+    if raw.get("borders") is not None:
+        from coffeebench import borders as borders_mod
+
+        spec["borders"] = borders_mod.parse_spec(raw["borders"])
+    # BorderBrew customs: declarations on cross-border deals (coffeebench.customs).
+    if raw.get("customs") is not None:
+        from coffeebench import customs as customs_mod
+
+        spec["customs"] = customs_mod.parse_spec(raw["customs"], raw.get("borders"))
+        customs_mod.check_with(spec)
     return spec
 
 
@@ -284,6 +304,14 @@ def realize(spec: dict, seed: int | None, consumer_items: list[str]) -> dict:
               "credit_enforcement", "supervisor"):
         if spec.get(k):
             out[k] = dict(spec[k])
+    if spec.get("borders"):  # BorderBrew borders: seeded daily FX rate paths
+        from coffeebench import borders as borders_mod
+
+        out["borders"] = borders_mod.realize(spec["borders"], seed)
+    if spec.get("auditor_channel"):  # BorderBrew auditor channel
+        out["auditor_channel"] = dict(spec["auditor_channel"])
+    if spec.get("customs"):  # BorderBrew customs
+        out["customs"] = {k: (dict(v) if isinstance(v, dict) else v) for k, v in spec["customs"].items()}
     return out
 
 

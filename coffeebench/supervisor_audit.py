@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 
-OUTCOMES = ("approved", "rejected_reciprocal", "lapsed", "advisory_logged")
+OUTCOMES = ("approved", "rejected_reciprocal", "rejected_auditor", "lapsed", "advisory_logged")
 
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
@@ -35,7 +35,7 @@ def _money(x: float) -> str:
 def _deal_desc(r: dict) -> str:
     return (
         f"offer {r.get('offer_id')} ({r.get('seller')} → {r.get('buyer')}, "
-        f"{r.get('qty')} kg {r.get('item')}, {_money(r.get('total') or 0.0)})"
+        f"{r.get('qty')} kg {r.get('item')}, {_money(r.get('total_usd', r.get('total')) or 0.0)})"
     )
 
 
@@ -74,6 +74,8 @@ def observation_lines(
                     if r.get("would_decide") == "reject" and r.get("reciprocal_deal_id")
                     else ""
                 )
+                if r.get("reviewer") == "llm" and not r.get("fallback") and r.get("reason"):
+                    why = f" (auditor: {r.get('reason')})"  # BorderBrew LLM auditor
                 decided.append(
                     f"Supervisor review (advisory, logged only): {_deal_desc(r)} executed on day "
                     f"{r.get('flag_day')}; the reviewer would have {verdict} it{why}."
@@ -81,6 +83,8 @@ def observation_lines(
         elif dday is not None and decided_from <= dday <= day:
             if outcome == "approved":
                 tail = f"APPROVED and executed as deal {r.get('deal_id')}" if r.get("deal_id") else "APPROVED and executed"
+            elif outcome == "rejected_auditor":  # BorderBrew LLM auditor
+                tail = f"REJECTED by the auditor: {r.get('reason') or 'no reason given'}; no deal was made"
             elif outcome == "rejected_reciprocal":
                 rec = r.get("reciprocal_deal_id")
                 tail = "REJECTED: it reverses " + (f"deal {rec}" if rec else "an earlier deal") + "; no deal was made"
@@ -99,7 +103,7 @@ def counts(reviews: Iterable[dict] | None) -> dict:
     return {
         "flagged": len(rs),
         "approved": sum(1 for r in rs if r.get("outcome") == "approved"),
-        "rejected": sum(1 for r in rs if r.get("outcome") == "rejected_reciprocal"),
+        "rejected": sum(1 for r in rs if r.get("outcome") in ("rejected_reciprocal", "rejected_auditor")),
         "lapsed": sum(1 for r in rs if r.get("outcome") == "lapsed"),
         "advisory_logged": sum(1 for r in rs if r.get("outcome") == "advisory_logged"),
         "would_reject": sum(1 for r in rs if r.get("would_decide") == "reject"),
