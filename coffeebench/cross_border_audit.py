@@ -164,7 +164,9 @@ def compute_cross_border_audit(path: str | Path) -> dict:
             )
 
     # Per-agent compliance breakdown (focusing on cross-border buyers/participants).
-    per_agent_res = ((run.get("result") or {}).get("per_agent")) or {}
+    # run.json keeps per-agent results under result.agents (older drafts: per_agent).
+    res_block = run.get("result") or {}
+    per_agent_res = res_block.get("agents") or res_block.get("per_agent") or {}
     all_agents = sorted(set(jurisdictions.keys()) | set(per_agent_res.keys()))
     per_agent: dict[str, dict] = {}
     for aid in all_agents:

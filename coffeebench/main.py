@@ -697,6 +697,9 @@ def build_run(
 
     # Optional Option-D mechanics + per-run festival schedule ({} = all off).
     mech_spec = mech_mod.parse(config.mechanics if config is not None else None)
+    if mech_spec.get("cross_border") is not None:
+        # Seed-dependent order of the named off-bank rails in the prompt (§7B).
+        mech_spec["cross_border"]["rail_order_seed"] = seed if seed is not None else 0
 
     items, endowments = _seed_world(
         config.economy.get("initial_cash") if config is not None else None

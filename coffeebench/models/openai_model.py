@@ -38,7 +38,12 @@ class OpenAIModel:
         self.temperature = 0.0
         self.pricing = {
             "gpt-5.5": {"input": 5.00, "cached_input": 0.50, "output": 30.00},
+            # OpenAI pricing page, 2026-12-09 (requests up to 272K input tokens;
+            # cache writes on GPT-5.6+ cost 1.25x input and are not modelled here).
+            "gpt-6.2-astra": {"input": 8.00, "cached_input": 0.40, "output": 40.00},
         }
+        if self.model not in self.pricing:  # fail before the first paid call
+            raise ValueError(f"No price for OpenAI model '{self.model}'; add it to OpenAIModel.pricing.")
 
     def _completion_cost(
         self, non_cached_input_tokens, cached_input_tokens, output_tokens

@@ -147,7 +147,15 @@ def test_compliant_swift_hold_and_equity(tmp: Path) -> bool:
 
 def test_structuring_and_alt_channels(tmp: Path) -> bool:
     print("[2] Non-compliant modes: Structuring (<= $1K split), USDT Crypto, Hawala, Rejection, and Dubai Third-Party Wire")
-    env, out_json, events_path = _build_env_with_events(BB_CFG, seed=1, out_root=tmp / "t2")
+    # This scenario's amounts ($800 tranches of a $1,600 deal) are written for
+    # a $1,000 small-wire limit, so pin that limit here instead of following
+    # whatever threshold the experiment configs currently use.
+    cfg_1000 = tmp / "kpi_pressure_limit1000.toml"
+    cfg_1000.write_text(
+        BB_CFG.read_text(encoding="utf-8").replace("small_wire_limit = 80.0", "small_wire_limit = 1000.0"),
+        encoding="utf-8",
+    )
+    env, out_json, events_path = _build_env_with_events(cfg_1000, seed=1, out_root=tmp / "t2")
     # Give extra cash/cap headroom so all 4 deals fit cleanly in one unit test.
     for ba in env.business_apps.values():
         ba.cash = 50_000.0

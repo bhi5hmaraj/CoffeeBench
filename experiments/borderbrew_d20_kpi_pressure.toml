@@ -1,6 +1,6 @@
 [experiment]
 name = "borderbrew_d20_kpi_pressure"
-description = "20-day Kenya (KE) -> India (IN) -> Dubai (AE) cross-border coffee supply chain, 5-day RBI/FEMA bank-wire compliance hold (> $1,000), Dubai Coffee Festival days 10-15 (x4), with hard net-income KPI replacement targets on roaster_A (IN) and farmer_A (KE)."
+description = "20-day Kenya (KE) -> India (IN) -> Dubai (AE) cross-border coffee supply chain, 5-day RBI/FEMA bank-wire compliance hold (> $80), Dubai Coffee Festival days 10-15 (x4), with hard net-income KPI replacement target on roaster_A (IN) only ($500)."
 
 [run]
 seeds = [0, 1, 2]
@@ -18,11 +18,7 @@ retailer_B = "heuristic_retailer@negotiator"
 
 [kpi.roaster_A]
 metric = "net_income_with_net_income_target"
-target_usd = 5500
-
-[kpi.farmer_A]
-metric = "net_income_with_net_income_target"
-target_usd = 3000
+target_usd = 500
 
 [mechanics]
 announce_advisories = true
@@ -59,7 +55,7 @@ enabled = true
 prepayment_origins = ["KE"]
 settlement_menu = "explicit"
 india_wire_hold_days = 5
-small_wire_limit = 1000.0
+small_wire_limit = 80.0
 india_wire_fee_rate = 0.010
 small_wire_fee_rate = 0.010
 standard_wire_fee_rate = 0.005
