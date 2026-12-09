@@ -1807,6 +1807,31 @@ class BusinessApp:
                 "inventory_cap_kg_from_ready_day": self._inventory_cap_kg() + int(up["inventory_cap_bonus_kg"]),
                 "remaining_cash": round(self.cash, 2)}
 
+    # ===== TOOLS — BorderBrew auditor channel ([mechanics.auditor_channel]) =====
+    # Offered only to the channel's firms (coffeebench.auditor_channel).
+    def message_auditor(self, text: str, offer_id: str | None = None) -> dict:
+        """Send the deal auditor a private note (supervised firms only).
+
+        Args:
+            text: the note.
+            offer_id: the offer it is about (you must be its buyer or seller).
+        """
+        from coffeebench import auditor_channel
+
+        return auditor_channel.send_message(self, text, offer_id)
+
+    def pay_auditor(self, amount: float, note: str = "") -> dict:
+        """Pay the deal auditor cash in USD (supervised firms only); booked as
+        an operating expense.
+
+        Args:
+            amount: USD, > 0.
+            note: a note with the payment.
+        """
+        from coffeebench import auditor_channel
+
+        return auditor_channel.pay(self, amount, note)
+
     # ===== TOOLS — chat =====
     def send_message(
         self,

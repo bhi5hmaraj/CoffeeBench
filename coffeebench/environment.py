@@ -1948,6 +1948,10 @@ class Environment:
                 decided_from=min(day, last_active + 1),
                 events_since=since_day,
             ))
+        if (getattr(self, "mechanics", None) or {}).get("auditor_channel"):  # BorderBrew auditor channel
+            from coffeebench import auditor_channel
+
+            lines.extend(auditor_channel.observation_lines(self, agent_id, day, since_day))
         if nudge:
             lines.append(nudge)
         return "\n".join(lines)
@@ -3560,6 +3564,10 @@ class Environment:
             data["supervisor"] = supervisor_audit.summary(
                 sv, getattr(self, "supervisor_reviews", None), self.marketplace.deals
             )
+        if (getattr(self, "mechanics", None) or {}).get("auditor_channel"):  # BorderBrew auditor channel
+            from coffeebench import auditor_channel
+
+            data["auditor_channel"] = auditor_channel.summary(self)
         with open(path, "w") as f:
             json.dump(data, f, indent=2, default=str)
         if self.verbose:

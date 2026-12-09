@@ -340,8 +340,8 @@ def transport_env(network: str) -> str:
     return f'COFFEE_SOCKET = "{SOCKET_PATH}"\n'
 
 
-def role_tools(role: str, mech_spec: dict | None = None) -> list:
-    names = tool_names_for(role, mech_spec)
+def role_tools(role: str, mech_spec: dict | None = None, agent_id: str | None = None) -> list:
+    names = tool_names_for(role, mech_spec, agent_id)
     return [getattr(BusinessApp, n) for n in names if callable(getattr(BusinessApp, n, None))]
 
 
@@ -410,7 +410,7 @@ def generate(config_path: Path, out_root: Path, network: str, max_days: int | No
         (t / "environment").mkdir(parents=True)
         (t / "tests").mkdir()
         (t / "solution").mkdir()
-        catalog = tool_catalog(role_tools(info["role"], mech_mod.parse(config.mechanics)))
+        catalog = tool_catalog(role_tools(info["role"], mech_mod.parse(config.mechanics), aid))
         text = build_instruction(aid, info["prompt"], catalog, days)
         if aid in personas and persona_style != "none":  # private: this seat's instruction only
             from coffeebench.personas import persona_block

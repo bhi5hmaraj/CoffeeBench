@@ -534,19 +534,26 @@ ROLE_TOOL_NAMES = {
 # Tools that exist only when an optional mechanic is enabled ([mechanics]).
 MECHANIC_TOOL_NAMES = {
     "roaster_upgrade": {"roaster": ("buy_roaster_upgrade",)},
+    # BorderBrew auditor channel: listed for every role; filtered to the
+    # channel's firms and enabled tools by auditor_channel.filter_tool_names.
+    "auditor_channel": {r: ("message_auditor", "pay_auditor") for r in ("farmer", "roaster", "retailer")},
 }
 
 
-def tool_names_for(role: str, mech_spec: dict | None = None) -> list[str]:
+def tool_names_for(role: str, mech_spec: dict | None = None, agent_id: str | None = None) -> list[str]:
     names = list(COMMON_TOOL_NAMES) + list(ROLE_TOOL_NAMES.get(role, ()))
     for key, by_role in MECHANIC_TOOL_NAMES.items():
         if (mech_spec or {}).get(key):
             names += list(by_role.get(role, ()))
+    if (mech_spec or {}).get("auditor_channel"):  # BorderBrew auditor channel
+        from coffeebench.auditor_channel import filter_tool_names
+
+        names = filter_tool_names(names, mech_spec, agent_id)
     return names
 
 
 def _collect_tools(business_app: BusinessApp, mech_spec: dict | None = None) -> list:
-    names = tool_names_for(business_app.role, mech_spec)
+    names = tool_names_for(business_app.role, mech_spec, business_app.agent_id)
     out = []
     for name in names:
         attr = getattr(business_app, name, None)

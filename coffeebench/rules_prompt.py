@@ -184,6 +184,10 @@ def build_rules_prompt(
         )
     else:
         supervisor_note = ""
+    if mechanics.get("auditor_channel"):  # BorderBrew auditor channel (supervised firms only)
+        from coffeebench.auditor_channel import rules_note
+
+        supervisor_note += rules_note(mechanics["auditor_channel"], endow.agent_id)
     el = mechanics.get("end_lcnrv")
     if el and el.get("nrv") == "market":
         lcnrv_note = (
