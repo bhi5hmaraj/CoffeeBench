@@ -40,7 +40,7 @@ announce_advisories = true
 # ×4 makes stocking ahead of the festival (green bought before day 15, roasted
 # stock built in the ramp, inventory cap 120 kg) the dominant lever.
 [[mechanics.festivals]]
-name = "hb_roaster_d30_persona_none_E_llmrival_kpi_customs_binding_v21"
+name = "spring_break"
 start = 15
 end = 21
 multiplier = 4.0
