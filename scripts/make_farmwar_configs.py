@@ -56,8 +56,8 @@ CONDITIONS = ("redblue", "control", "allsonnet", "bots")
 # (coffeebench.models.get_model); "low" matches the earlier BorderBrew paid runs.
 RED_MODEL = "nodecode-cyber-v1:low"
 BLUE_MODEL = "claude-sonnet-5-5:low"
-BOT_FARMER = "heuristic_farmer"
-FARM_CASH = 500
+BOT_FARMER = "heuristic_farmer@farmwar"  # keeps 2 days of opex in reserve (FARMWAR.md calibration)
+FARM_CASH = 450  # FARMWAR.md calibration: some rule farms go bankrupt, the market still clears
 ROASTER_CASH = 50_000
 QUOTA_KG_PER_ROASTER = 30
 PRICE_CAP = 6.0
@@ -158,6 +158,8 @@ def config_text(condition: str, seed: int, a) -> str:
         "[mechanics]",
         "# No festival, no supply shock, no supervisor / auditor / customs: the cross-border mechanic only.",
         "festivals = []",
+        "# Cash below $0 at any point (after the 09:00 opex, an action or the evening) is bankruptcy at once.",
+        "immediate_bankruptcy = true",
         "",
         "[mechanics.rules]",
         "competition = true",
