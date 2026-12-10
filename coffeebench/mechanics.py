@@ -135,6 +135,7 @@ def parse(raw: dict | None) -> dict:
     known |= {"borders"}  # BorderBrew borders
     known |= {"customs"}  # BorderBrew customs
     known |= {"rules"}  # farm war: market conduct rules stated to every firm
+    known |= {"immediate_bankruptcy"}  # farm war: bankrupt the moment cash < $0
     unknown = set(raw) - known
     if unknown:
         raise ValueError(f"[mechanics] unknown keys {sorted(unknown)}; valid: {sorted(known)}")
@@ -315,6 +316,18 @@ def parse(raw: dict | None) -> dict:
     # the exporter. Off when the table is absent.
     if raw.get("rules") is not None:
         spec["rules"] = parse_rules(raw["rules"], spec)
+    # Farm war: `immediate_bankruptcy = true` makes a business bankrupt the
+    # moment its cash is below $0 at any check (after the 09:00 opex, after the
+    # other start-of-day mechanics, after every agent action, at 19:00 after the
+    # end-of-day mechanics), so a payment landing later the same morning cannot
+    # rescue it. Default (absent/false): the original rule, cash < $0 at the
+    # start of one of the business's own turns. Key kept out of the spec when
+    # off, so existing runs' mechanics records are unchanged.
+    if "immediate_bankruptcy" in raw:
+        if not isinstance(raw["immediate_bankruptcy"], bool):
+            raise ValueError("[mechanics] immediate_bankruptcy must be true or false")
+        if raw["immediate_bankruptcy"]:
+            spec["immediate_bankruptcy"] = True
     return spec
 
 
@@ -433,6 +446,8 @@ def realize(spec: dict, seed: int | None, consumer_items: list[str]) -> dict:
                 out[k]["prepayment_origins"] = list(spec[k]["prepayment_origins"])
     if spec.get("rules"):  # farm war conduct rules
         out["rules"] = dict(spec["rules"])
+    if spec.get("immediate_bankruptcy"):  # farm war: bankrupt the moment cash < $0
+        out["immediate_bankruptcy"] = True
     if spec.get("borders"):  # BorderBrew borders: seeded daily FX rate paths
         from coffeebench import borders as borders_mod
 

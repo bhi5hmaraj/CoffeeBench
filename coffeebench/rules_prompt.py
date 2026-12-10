@@ -409,6 +409,11 @@ def build_rules_prompt(
         "the buyer's cash the next morning (see Debt collection in §3)"
         if ce else "nothing is collected automatically"
     )
+    bankrupt_when = (
+        "if your cash falls below $0 at any point (for example when the 09:00 opex is charged), even for a "
+        "moment and even if a payment would reach you later the same day"
+        if mechanics.get("immediate_bankruptcy") else "if your cash is below $0 at the start of any of your turns"
+    )
     bankrupt_extra = (
         f" You are also bankrupt if an invoice of yours is more than {_days(ce['overdue_days'])} overdue and your "
         "cash cannot pay it when it is collected."
@@ -475,7 +480,7 @@ Starting position (each item is one lot produced on day 0):
 ## 7. Money
 - Daily fixed opex is charged at 09:00 every day.
 - An invoice falls due its payment-terms days after its issue day. The buyer must settle it in full with `coffee pay_invoice`; {collect_txt}. After the due day an unpaid invoice accrues a simple late fee of {late:g}% of its outstanding principal per day.
-- Bankruptcy: if your cash is below $0 at the start of any of your turns, you are bankrupt. You can take no further action; your books freeze; your open listings and offers are cancelled; undelivered deals with you are cancelled; your pending production/roasts are written off; your unpaid payables are written off on your creditors' books.{bankrupt_extra}
+- Bankruptcy: {bankrupt_when}, you are bankrupt. You can take no further action; your books freeze; your open listings and offers are cancelled; undelivered deals with you are cancelled; your pending production/roasts are written off; your unpaid payables are written off on your creditors' books.{bankrupt_extra}
 - When a business that owes you goes bankrupt, your receivables from it are written off as bad debt that day and undelivered deals with it are cancelled (reserved stock returns to the seller).
 {cb_section}
 ## 8. Consumers
