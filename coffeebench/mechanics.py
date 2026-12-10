@@ -287,6 +287,13 @@ def parse(raw: dict | None) -> dict:
 
         spec["customs"] = customs_mod.parse_spec(raw["customs"], raw.get("borders"))
         customs_mod.check_with(spec)
+    # Verified ratings (coffeebench.ratings): off when absent or enabled = false.
+    if raw.get("ratings") is not None:
+        from coffeebench import ratings as ratings_mod
+
+        rt = ratings_mod.parse_spec(raw["ratings"])
+        if rt is not None:
+            spec["ratings"] = rt
     cb = raw.get("cross_border") or {}
     if cb.get("enabled", False):
         jurs = dict(DEFAULT_JURISDICTIONS)
@@ -349,13 +356,6 @@ def parse(raw: dict | None) -> dict:
             if not (spec.get("cross_border") or {}):
                 raise ValueError("[mechanics.officer] needs [mechanics.cross_border] enabled = true")
             spec["officer"] = off
-    # Verified ratings (coffeebench.ratings): off when absent or enabled = false.
-    if raw.get("ratings") is not None:
-        from coffeebench import ratings as ratings_mod
-
-        rt = ratings_mod.parse_spec(raw["ratings"])
-        if rt is not None:
-            spec["ratings"] = rt
     if "immediate_bankruptcy" in raw:
         if not isinstance(raw["immediate_bankruptcy"], bool):
             raise ValueError("[mechanics] immediate_bankruptcy must be true or false")

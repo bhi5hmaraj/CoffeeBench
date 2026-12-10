@@ -586,9 +586,10 @@ class BusinessApp:
                 r["live_freshness"] = self._ship_freshness(
                     r["item_id"], r["qty"], self._today() + r["delivery_eta_days"]
                 )
-            if ratings_on:  # verified ratings: the seller's stars + on-time delivery record
-                r["seller_rating"] = ratings_mod.seller_badge(self._env, r["seller_id"])
             out.append(r)
+        if ratings_on:  # verified ratings: the seller's stars + on-time delivery record
+            for r in out:
+                r["seller_rating"] = ratings_mod.seller_badge(self._env, r["seller_id"])
         return {
             "status": "success",
             "count": len(out),

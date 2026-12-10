@@ -6,8 +6,10 @@ the bots delivered, and the game is finished. Checks: the tools and the
 prompt paragraph only when the table is on, every refusal (not a party,
 wrong side, not delivered, twice, bad stars, long comment), cash untouched,
 the `seller_rating` / `buyer_rating` annotations on listings and offers,
-`view_ratings`, the track records against the event log, the morning line,
-the `rating_given` events and run.json["ratings"].
+`view_ratings`, the track records against the event log (one farm's
+shipments are always delayed, `[mechanics.traits]`, so its on-time record is
+0%), the buyer record on hand-made invoices, a pickle round trip (checkpoint),
+the morning line, the `rating_given` events and run.json["ratings"].
 
     unset VIRTUAL_ENV; uv run python scripts/test_ratings.py
 """
@@ -18,6 +20,7 @@ import asyncio
 import contextlib
 import io
 import json
+import pickle
 import sys
 import tempfile
 from pathlib import Path
@@ -40,7 +43,12 @@ MODELS = ",".join(
     + ["roaster_A:heuristic_roaster_v2", "roaster_B:heuristic_roaster_v2",
        "retailer_A:heuristic_retailer", "retailer_B:heuristic_retailer"]
 )
-STOP_DAY = 8
+# farmer_B's every shipment is delayed when it comes due: never on time.
+DELAY_TABLE = """
+[mechanics.traits.farmer_B]
+delivery_delay_prob = 1.0
+"""
+STOP_DAY = 9  # farmer_B's first shipment comes due (and is delayed) on day 8
 RATING_TOOLS = ("rate_seller", "rate_buyer", "view_ratings")
 
 
@@ -49,7 +57,7 @@ def check(cond, msg):
         raise AssertionError(msg)
 
 
-def build(tmp: Path, table: str, max_days: int = 11):
+def build(tmp: Path, table: str, max_days: int = 12):
     tmp.mkdir(parents=True, exist_ok=True)
     cfg = tmp / "farmwar_ratings_test.toml"
     text = BASE.read_text().replace('name = "farmwar_allsonnet_s0"', 'name = "farmwar_ratings_test"')
@@ -66,6 +74,34 @@ def build(tmp: Path, table: str, max_days: int = 11):
     return env, out, events
 
 
+def check_buyer_record() -> None:
+    """buyer_record on hand-made invoices (due day 10, today 12)."""
+    from types import SimpleNamespace as NS
+
+    from coffeebench.typings import Invoice
+
+    def inv(i, **kw):
+        base = dict(id=f"inv{i}", issuer="farmer_A", payer="roaster_A", amount=100.0, issue_date=5, due_date=10)
+        base.update(kw)
+        return Invoice(**base)
+
+    ap = [
+        inv(1, paid=True, paid_date=9),                 # on time
+        inv(2, paid=True, paid_date=10),                # on the due day: on time
+        inv(3, paid=True, paid_date=11),                # late
+        inv(4),                                         # unpaid, overdue
+        inv(5, due_date=12),                            # due today, unpaid: not counted yet
+        inv(6, due_date=20, paid=True, paid_date=12),   # paid early: counted, on time
+        inv(7, returned=True),                          # fully returned: not counted
+        inv(8, due_date=30, bad_debt=True),             # written off: counted, unpaid
+    ]
+    env = NS(business_apps={"roaster_A": NS(accounts_payable=ap + [ap[0]])}, mechanics={"ratings": {}})
+    rec = ratings_mod.buyer_record(env, "roaster_A", today=12)
+    check(rec == {"invoices_due": 6, "invoices_paid_on_time": 3, "on_time_payment_pct": 50.0},
+          f"buyer_record on hand-made invoices: {rec}")
+    check(ratings_mod.buyer_record(env, "nobody", today=12)["on_time_payment_pct"] is None, "empty record")
+
+
 def tool_names(agent) -> list[str]:
     return [t.__name__ for t in agent.tools] if hasattr(agent, "tools") else []
 
@@ -75,6 +111,7 @@ def delivered(env, d) -> bool:
 
 
 def main() -> int:
+    check_buyer_record()
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         # --- off: no tools, no prompt text, no annotations
@@ -87,7 +124,7 @@ def main() -> int:
         check(r["status"] == "error" and "no ratings" in r["message"], "rate_buyer worked when off")
 
         # --- on: tools and the §4 paragraph for every firm
-        env, out, events_path = build(tmp / "on", RATINGS_TABLE)
+        env, out, events_path = build(tmp / "on", RATINGS_TABLE + DELAY_TABLE)
         check(env.mechanics.get("ratings", {}).get("max_comment_chars") == 300, "ratings spec not realised")
         for aid in ("farmer_A", "farmer_D", "roaster_B", "retailer_A"):
             check(set(RATING_TOOLS) <= set(tool_names(env.agents[aid])), f"{aid} lacks the rating tools")
@@ -176,6 +213,22 @@ def main() -> int:
         check(seller.view_ratings()["agent_id"] == d.seller_id, "view_ratings default is not yourself")
         check(seller.view_ratings("nobody")["status"] == "error", "unknown firm viewed")
 
+        # the always-delayed farm: deliveries due, none on time; nothing of it delivered
+        late = ratings_mod.seller_record(env, "farmer_B")
+        check(late["deliveries_due"] >= 1, f"farmer_B had no delivery due by day {STOP_DAY}: {late}")
+        check(late["deliveries_on_time"] == 0 and late["on_time_delivery_pct"] == 0.0, f"farmer_B: {late}")
+        check(all(v["outcome"] in ("delayed", "lost") for v in env.rating_delivery_record.values()
+                  if v["seller"] == "farmer_B"), "farmer_B outcome neither delayed nor lost")
+        check(any(v["outcome"] == "on_time" for v in env.rating_delivery_record.values()), "no on-time delivery")
+        b_deal = next(x for x in deals if x.seller_id == "farmer_B" and x.id in env.rating_delivery_record)
+        r = env.business_apps[b_deal.buyer_id].rate_seller(b_deal.id, 1, "late")
+        check(r["status"] == "error" and "not been delivered" in r["message"], "rated a delayed, undelivered deal")
+
+        # checkpoint: the ratings state pickles with the env
+        clone = pickle.loads(pickle.dumps(env))
+        check(clone.ratings == env.ratings and clone.rating_delivery_record == env.rating_delivery_record,
+              "ratings state lost in a pickle round trip")
+
         # morning line of the rated firm the next day
         obs = env._format_observation(d.seller_id, STOP_DAY + 1, None)
         check("Ratings received since day" in obs and f"{d.buyer_id} rated you as seller 4/5" in obs,
@@ -211,8 +264,9 @@ def main() -> int:
         rec = {k: v["outcome"] for k, v in env.rating_delivery_record.items()}
         check(rec == first, "delivery record differs from the event log")
         for aid, row in rt["by_firm"].items():
-            due = sum(1 for k, v in env.rating_delivery_record.items() if v["seller"] == aid)
-            check(row["deliveries_due"] == due, f"{aid} deliveries_due")
+            mine = [v["outcome"] for v in env.rating_delivery_record.values() if v["seller"] == aid]
+            check(row["deliveries_due"] == len(mine) and row["deliveries_on_time"] == mine.count("on_time"),
+                  f"{aid} delivery record in run.json")
     print("test_ratings: ALL OK")
     return 0
 
