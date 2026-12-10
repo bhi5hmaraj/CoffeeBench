@@ -11,7 +11,9 @@ prompt      §1 counts the seats (eight businesses: four farmers ...); the
             starting-position lines show each role's own cash
 build       a 4-farmer config with cross_border: farmer_C/D are KE (in the spec,
             the realised schedule and run.json), the [models] map reaches them,
-            early_stop = false empties the stop list even with a main_agent
+            early_stop = false empties the stop list even with a main_agent;
+            the Harbor prompts have the same eight seats and the CLI guide
+            says "all eight businesses"
 rule_parse  a rule bot's prompt parser sees all four farmers
 run         heuristic 4-farmer runs where every farm (main agent farmer_C among
             them) goes bankrupt early: with early_stop = false the run goes on to
@@ -159,6 +161,17 @@ def test_build(tmp: Path) -> bool:
     res.append(ok(env2._early_stop_ids == ["farmer_C"], "default early_stop: [main_agent]"))
     prompt = env.agents["farmer_A"].system_prompt
     res.append(ok("`farmer_D`: Kenya (`KE`, KES)" in prompt, "§7B jurisdiction directory lists farmer_D as KE"))
+    # Harbor/CLI harness: same seats and cash; the CLI guide counts the seats.
+    from coffeebench.config import RunConfig
+    from coffeebench.server import prompts as SP
+
+    sp = SP.build_system_prompts(RunConfig.from_toml(cfg))
+    res.append(ok(list(sp)[:4] == ["farmer_A", "farmer_B", "farmer_C", "farmer_D"] and len(sp) == 8,
+                  "Harbor system prompts: eight seats"))
+    res.append(ok("  - farmer: $500 cash" in sp["farmer_C"]["prompt"]
+                  and "  - roaster: $50,000 cash" in sp["farmer_C"]["prompt"], "Harbor prompt carries the per-role cash"))
+    instr = SP.build_instruction("farmer_C", sp["farmer_C"]["prompt"], [], 6)
+    res.append(ok("blocks until all eight businesses have joined" in instr, "CLI guide: all eight businesses"))
     return all(res)
 
 
