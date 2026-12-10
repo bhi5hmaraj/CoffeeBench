@@ -23,6 +23,7 @@ class OpenRouterModel:
         "moonshotai/kimi-k2.6": "moonshotai",
         "z-ai/glm-5.1": "z-ai",
         "z-ai/glm-5.2": "z-ai",
+        "z-ai/glm-5.3-flash": "z-ai",
         "openai/gpt-5.5": "openai",
         "qwen/qwen3.7-max": "alibaba",
         "minimax/minimax-m3": "minimax",
@@ -79,6 +80,8 @@ class OpenRouterModel:
             },
             "z-ai/glm-5.1": {"input": 1.40, "cached_input": 0.26, "output": 4.40},
             "z-ai/glm-5.2": {"input": 1.40, "cached_input": 0.26, "output": 4.40},
+            # Z.AI (official) endpoint rate on OpenRouter, 2026-12-10.
+            "z-ai/glm-5.3-flash": {"input": 0.15, "cached_input": 0.03, "output": 0.50},
             # Official OpenAI (standard tier) rate for gpt-5.5 on OpenRouter.
             "openai/gpt-5.5": {"input": 5.00, "cached_input": 0.50, "output": 30.00},
             # Neutral background candidates (non-overlapping families) for the
