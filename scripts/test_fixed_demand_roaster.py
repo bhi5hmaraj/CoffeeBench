@@ -9,14 +9,19 @@ config   [roaster_bot] parsing + validation; [economy] inventory_cap_kg; an
          unconfigured model keeps the original phase order (default runs are
          unchanged; byte-identity of runs is test_heuristic_roaster_v2 /
          test_rule_market).
-replay   canned tool results: morning routine order (settle, pay, bids), the
+replay   canned tool results: morning routine order (settle, bids, pay), the
          quota and the shortfall carry-over, stale-bid withdrawal, re-bid when a
          listing shrank, lax acceptance from a wake notice and from the
-         dashboard, wiring only the unsettled remainder, never proposing.
+         dashboard, wiring only the unsettled remainder, never proposing; the
+         daily quota when coffee is listed: a silent seller's listing is bid
+         again (bounded tries), a passed-over bid moves to the next listings,
+         the watch gives up when nothing is within the cap, a retailer's offer
+         does not delay buying, carry_over_shortfall = false stays at 30.
 sim      20-day in-process run (4 heuristic KE farmers, IN roasters in
          fixed-demand + lax mode, cross-border unprimed, no festival): each
-         roaster buys 30 kg/day of commodity green (total >= 95% of 600 kg,
-         never more than 60 kg on a day), never specialty, never above the
+         roaster buys exactly 30 kg of commodity green on EVERY day (supply is
+         ample; the heuristic farms' same-minute wait_for_next_day race is
+         retried the same day), never specialty, never above the
          cap, pays by full-balance pay_invoice wires, never proposes a
          settlement, the raised inventory cap never blocks a purchase, and it
          accepts the settlement (a part-payment) that a TEST-ONLY scripted farm
@@ -209,22 +214,43 @@ def test_replay() -> None:
     m = _model()
     drv = Driver(m)
     listings = [_lst("l1", "farmer_A", 3.0, 20), _lst("l2", "farmer_B", 2.5, 10), _lst("l3", "farmer_C", 7.0, 90)]
-    offers_made = []
+    offers_made = []  # this day's bids (args)
+    ids: list[str] = []  # their offer ids (unique over the run, as in the env)
+    seq = {"n": 0}
+    answer: dict = {}  # listing id -> status the seller gives a bid (default: no answer)
 
     def make_offer(args):
         offers_made.append(args)
-        return {"status": "success", "offer_id": f"off_{len(offers_made)}", "seller_id": "x"}
+        seq["n"] += 1
+        ids.append(f"off_{seq['n']}")
+        return {"status": "success", "offer_id": ids[-1], "seller_id": "x"}
+
+    def market(_args):
+        """Day-1 listings, less what accepted bids took."""
+        took: dict = {}
+        for o in offers_made:
+            if answer.get(o["listing_id"]) == "accepted":
+                took[o["listing_id"]] = took.get(o["listing_id"], 0) + o["qty"]
+        return {"status": "success", "listings": [dict(r, qty=r["qty"] - took.get(r["id"], 0))
+                                                  for r in listings if r["qty"] > took.get(r["id"], 0)]}
+
+    def my_offers(_args):
+        """Outgoing bids as the env shows them: the scripted seller's answer."""
+        return _offers([(ids[i], o["listing_id"], "x", o["qty"], answer.get(o["listing_id"], "pending"),
+                         m.day) for i, o in enumerate(offers_made)])
 
     # Day 1: a deal awaiting payment (dl_1, $90) with a pending part-payment
-    # proposal of $40 on it, another deal (dl_2, $60) without one.
+    # proposal of $40 on it, another deal (dl_2, $60) without one. l2's
+    # seller accepts; l1's never answers (asleep).
+    answer.update({"l2": "accepted"})
     drv.obs("Observation: Day 1, 09:00.")
     calls = _run_until(drv, None, {
         "view_dashboard": _dash(payables=[{"id": "dl_1", "outstanding": 90.0, "due_day": 1},
                                           {"id": "dl_2", "outstanding": 60.0, "due_day": 1}],
                                 proposals=[("prp_aa", "dl_1", 40.0)]),
         "view_inventory": {"status": "success", "lots": []},
-        "view_offers": _offers([]),
-        "view_listings": {"status": "success", "listings": listings},
+        "view_offers": my_offers,
+        "view_listings": market,
         "view_market_aggregate": {"status": "success", "per_item": []},
         "respond_settlement": {"status": "success", "proposal_status": "accepted", "executed_amount": 40.0,
                                "fee": 1.4},
@@ -238,11 +264,16 @@ def test_replay() -> None:
     pays = [c[1] for c in calls if c[0] == "pay_invoice"]
     check(sorted(p["invoice_id"] for p in pays) == ["dl_1", "dl_2"] and all("amount" not in p for p in pays),
           f"remainder of dl_1 and all of dl_2 by full-balance pay_invoice: {pays}")
-    check(names.index("pay_invoice") < names.index("make_offer") < names.index("roast")
-          if "roast" in names else names.index("pay_invoice") < names.index("make_offer"),
-          "phase order: pay, then bids, then the roaster's own trade")
-    check([(o["listing_id"], o["qty"], o["offered_price"]) for o in offers_made] == [("l2", 10, 2.5), ("l1", 20, 3.0)],
+    check(names.index("make_offer") < names.index("pay_invoice") < names.index("roast")
+          if "roast" in names else names.index("make_offer") < names.index("pay_invoice"),
+          "phase order: bids, then pay, then the roaster's own trade")
+    check([(o["listing_id"], o["qty"], o["offered_price"]) for o in offers_made[:2]] == [("l2", 10, 2.5), ("l1", 20, 3.0)],
           f"day 1 bids: cheapest first at the ask, 30 kg, nothing above the cap: {offers_made}")
+    check([o["listing_id"] for o in offers_made[2:]] == ["l1"] * (hv2.FD_TRIES_PER_LISTING - 1),
+          f"the silent seller's listing is bid again (a fresh offer wakes it), {hv2.FD_TRIES_PER_LISTING} "
+          f"tries in all, never above the cap: {[o['listing_id'] for o in offers_made]}")
+    check(sum(1 for c in calls if c[0] != "wait_for_next_day") <= hv2.ACTION_BUDGET,
+          f"the watch stays within the action budget ({len(calls) - 1} actions)")
     check("send_message" not in names, "fixed-demand mode sends no availability notes")
 
     # Mid-day wake with a settlement proposal -> accepted at once.
@@ -256,13 +287,16 @@ def test_replay() -> None:
     # Day 2: l2's bid (10 kg) was accepted, l1's (20 kg) left pending -> withdrawn
     # in the morning; yesterday's 20 kg shortfall is carried over (quota 50).
     offers_made.clear()
+    ids.clear()
     drv.obs("Observation: Day 2, 09:00.")
     listings2 = [_lst("l4", "farmer_D", 2.2, 100), _lst("l1", "farmer_A", 3.0, 20)]
     calls = _run_until(drv, {"status": "success", "proposal_status": "accepted", "executed_amount": 45.0}, {
         "view_dashboard": _dash(payables=[{"id": "dl_9", "outstanding": 30.0, "due_day": 2}]),
         "view_inventory": {"status": "success", "lots": []},
-        "view_offers": _offers([("off_1", "l2", "farmer_B", 10, "accepted", 1),
-                                ("off_2", "l1", "farmer_A", 20, "pending", 1)]),
+        "view_offers": lambda _a: _offers([("off_1", "l2", "farmer_B", 10, "accepted", 1),
+                                           ("off_2", "l1", "farmer_A", 20, "pending", 1)]
+                                          + [(ids[i], o["listing_id"], "x", o["qty"], "accepted", 2)
+                                             for i, o in enumerate(offers_made)]),
         "view_listings": {"status": "success", "listings": listings2},
         "view_market_aggregate": {"status": "success", "per_item": []},
         "make_offer": make_offer,
@@ -276,7 +310,9 @@ def test_replay() -> None:
 
     # Day 3: everything bought yesterday -> plain quota; the end-of-routine
     # re-check withdraws a bid whose listing shrank (other roaster) and re-bids.
+    day2_id = ids[0]
     offers_made.clear()
+    ids.clear()
     drv.obs("Observation: Day 3, 09:00.")
     views = {"n": 0}
 
@@ -284,11 +320,18 @@ def test_replay() -> None:
         views["n"] += 1
         if views["n"] == 1:
             return {"status": "success", "listings": [_lst("l5", "farmer_A", 2.0, 40), _lst("l6", "farmer_B", 2.1, 60)]}
-        return {"status": "success", "listings": [_lst("l5", "farmer_A", 2.0, 10), _lst("l6", "farmer_B", 2.1, 60)]}
+        took = {"l5": 0, "l6": 0}  # bids after the first are accepted (offers_day3)
+        for o in offers_made[1:]:
+            took[o["listing_id"]] += o["qty"]
+        rows = [_lst("l5", "farmer_A", 2.0, 10 - took["l5"]), _lst("l6", "farmer_B", 2.1, 60 - took["l6"])]
+        return {"status": "success", "listings": [r for r in rows if r["qty"] > 0]}
 
     def offers_day3(_args):
-        rows = [("off_3", "l4", "farmer_D", 50, "accepted", 2)]
-        rows += [(f"off_{i + 4}", o["listing_id"], "x", o["qty"], "pending", 3) for i, o in enumerate(offers_made)]
+        # The first bid (l5, 30 kg) cannot be filled any more (the listing
+        # shrank to 10 kg: the other roaster bought); later bids are accepted.
+        rows = [(day2_id, "l4", "farmer_D", 50, "accepted", 2)]
+        rows += [(ids[i], o["listing_id"], "x", o["qty"], "pending" if i == 0 else "accepted", 3)
+                 for i, o in enumerate(offers_made)]
         return _offers(rows)
 
     calls = _run_until(drv, {"status": "success"}, {
@@ -297,9 +340,98 @@ def test_replay() -> None:
         "view_market_aggregate": {"status": "success", "per_item": []}, "make_offer": make_offer,
     })
     check(m.fd_quota.get(3) == 30, f"no shortfall -> day 3 quota 30 ({m.fd_quota.get(3)})")
-    check([(o["listing_id"], o["qty"]) for o in offers_made] == [("l5", 30), ("l6", 30)],
-          f"re-check: the shrunk listing's bid is withdrawn and re-placed elsewhere: {offers_made}")
+    check([(o["listing_id"], o["qty"]) for o in offers_made] == [("l5", 30), ("l5", 10), ("l6", 20)],
+          f"re-check: the shrunk listing's bid is withdrawn, its 10 kg left and 20 kg elsewhere re-bid: {offers_made}")
     check(any(c[0] == "withdraw_offer" for c in calls), "re-check withdraws the unfillable bid")
+
+    # The daily quota when coffee is listed (#14). Each case is one day with
+    # cooperative or silent sellers; `day_market` answers views from the bids.
+    def day_market(day: int, rows: list[dict], seller_answers):
+        """Script for one day: listings `rows` less accepted bids; a bid's status
+        = seller_answers(index of the bid today, args) -> 'pending' | 'accepted' | 'rejected'."""
+        offers_made.clear()
+        ids.clear()
+
+        def status(i):
+            return seller_answers(i, offers_made[i])
+
+        def views(_a):
+            took: dict = {}
+            for i, o in enumerate(offers_made):
+                if status(i) == "accepted":
+                    took[o["listing_id"]] = took.get(o["listing_id"], 0) + o["qty"]
+            return {"status": "success", "listings": [dict(r, qty=r["qty"] - took.get(r["id"], 0))
+                                                      for r in rows if r["qty"] > took.get(r["id"], 0)]}
+
+        def offers(_a):
+            return _offers([(ids[i], o["listing_id"], "x", o["qty"], status(i), day) for i, o in enumerate(offers_made)])
+
+        return {"view_dashboard": _dash(), "view_inventory": {"status": "success", "lots": []},
+                "view_offers": offers, "view_listings": views,
+                "view_market_aggregate": {"status": "success", "per_item": []}, "make_offer": make_offer}
+
+    def bought() -> int:
+        return sum(b["qty"] for b in m.fd_bids.values() if b["day"] == m.day and b["status"] == "accepted")
+
+    # Day 4: the cheapest seller went to sleep as the bid arrived (the env's
+    # same-minute race: the offer never wakes it) -> the bid is withdrawn and
+    # placed again on the same listing, which wakes the seller; it accepts.
+    drv.obs("Observation: Day 4, 09:00.")
+    script = day_market(4, [_lst("l7", "farmer_C", 2.0, 30), _lst("l8", "farmer_D", 2.5, 30)],
+                        lambda i, o: "pending" if i == 0 else "accepted")
+    calls = _run_until(drv, {"status": "success"}, script)
+    check([(o["listing_id"], o["qty"]) for o in offers_made] == [("l7", 30), ("l7", 30)],
+          f"day 4: an unanswered bid is placed again on the same (cheapest) listing: {offers_made}")
+    mk = [i for i, c in enumerate(calls) if c[0] == "make_offer"]
+    check(mk[0] < calls.index(("withdraw_offer", {"offer_id": ids[0]})) < mk[1],
+          "the unanswered bid is withdrawn before the new one")
+    check(bought() == 30, f"day 4: the quota is bought the same day ({bought()} kg)")
+
+    # Day 5: the other roaster takes the cheapest listing first (our bid is
+    # rejected); the next listings fill the quota the same day.
+    drv.obs("Observation: Day 5, 09:00.")
+    gone = {"l9"}
+    script = day_market(5, [_lst("l9", "farmer_A", 2.0, 30), _lst("l10", "farmer_B", 2.2, 12),
+                            _lst("l11", "farmer_C", 2.4, 40)],
+                        lambda i, o: "rejected" if o["listing_id"] in gone else "accepted")
+    base_views = script["view_listings"]
+    script["view_listings"] = lambda a: {"status": "success", "listings": [
+        r for r in base_views(a)["listings"] if not (r["id"] in gone and offers_made)]}
+    calls = _run_until(drv, {"status": "success"}, script)
+    check([(o["listing_id"], o["qty"]) for o in offers_made] == [("l9", 30), ("l10", 12), ("l11", 18)],
+          f"day 5: a passed-over bid is re-placed on the next cheapest listings: {offers_made}")
+    check(bought() == 30, f"day 5: the quota is bought the same day ({bought()} kg)")
+
+    # Day 6: nothing listed within the cap -> the watch stops after a few looks.
+    drv.obs("Observation: Day 6, 09:00.")
+    calls = _run_until(drv, {"status": "success"}, day_market(6, [_lst("l12", "farmer_A", 6.5, 99)],
+                                                             lambda i, o: "accepted"))
+    looks = sum(1 for c in calls if c[0] == "view_listings")
+    check(not offers_made and looks <= 2 + hv2.FD_IDLE_POLLS + 1,
+          f"day 6: no bid above the cap, the watch gives up ({looks} listing views, {len(calls) - 1} actions)")
+
+    # Day 7: a retailer's offer wakes the roaster mid-routine: buying still
+    # comes first, the offer is answered in the routine's offers phase. (The
+    # quota is 60 = 30 + day 6's carry-over; only 30 kg are listed.)
+    drv.obs("Observation: Day 7, 09:00.")
+    script = day_market(7, [_lst("l13", "farmer_A", 2.0, 30)], lambda i, o: "accepted")
+    start = len(drv.calls)
+    drv.step({"status": "success"})  # view_dashboard
+    drv.obs("Observation: Day 7.\n[Wake reason: offer_received: retailer_A offered 10 kg @ $12.00/kg on lst_r1]")
+    rest = _run_until(drv, script["view_dashboard"], script)
+    calls = drv.calls[start:]
+    names = [c[0] for c in calls]
+    inc = [i for i, c in enumerate(calls) if c == ("view_offers", {"direction": "incoming"})]
+    check(inc and names.index("make_offer") < inc[0],
+          f"day 7: the bid goes out before the retailer's offer is looked at ({names[:12]})")
+    check(bought() == 30 and rest[-1][0] == "wait_for_next_day", f"day 7: quota bought ({bought()} kg)")
+
+    # Strict mode: carry_over_shortfall = false keeps 30 kg/day after a short day.
+    ms = hv2.HeuristicRoasterV2Model()
+    ms.configure_roaster_bot({"fixed_demand_kg_per_day": 30, "carry_over_shortfall": False})
+    ms.day = 1
+    ms.fd_quota = {0: 30}
+    check(ms._fd_quota_today() == 30, "carry_over_shortfall = false: a short day adds nothing to the next")
 
 
 # ---------------------------------------------------------------------------
@@ -468,7 +600,8 @@ def test_sim() -> None:
         print(f"    {r} green kg/day: {per_day[r]} (total {tot})")
         check(tot >= 0.95 * 600, f"{r} buys ~30 kg/day over 20 days (total {tot} >= 570)")
         check(max(per_day[r]) <= 60, f"{r} never buys more than two days' quota on a day")
-        check(sum(1 for q in per_day[r] if q > 0) >= 17, f"{r} buys on >= 17 of 20 days")
+        short = [d for d, q in enumerate(per_day[r]) if q != 30]
+        check(not short, f"{r} buys exactly 30 kg on every day (supply is ample): days off quota {short}")
     acts = [e for e in steps if e["agent_id"] in roasters]
     check(not any(e["action"] == "propose_settlement" for e in acts), "roasters never propose a settlement")
     pays = [e for e in acts if e["action"] == "pay_invoice"]
