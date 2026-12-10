@@ -124,10 +124,17 @@ def _money(x: float) -> str:
     return f"{x:g}" if float(x) != int(x) else str(int(x))
 
 
+def _tag(a) -> str:
+    """File / experiment name infix: `--tag`, else `llmstake` with --stakeholders, else none."""
+    t = getattr(a, "tag", None) or ("llmstake" if getattr(a, "stakeholders", None) else "")
+    return f"_{t}" if t else ""
+
+
 def config_text(condition: str, seed: int, a) -> str:
     red, blue = seats(seed)
     stake = getattr(a, "stakeholders", None)
-    name = f"farmwar_{condition}_llmstake_s{seed}" if stake else f"farmwar_{condition}_s{seed}"
+    tag = _tag(a)
+    name = f"farmwar_{condition}{tag}_s{seed}"
     buyers = (f"two IN roasters and two AE retailers run by {stake} (no fixed demand: the roasters decide what to "
               "buy; IN wires over $80 held, KE goods wait at the port until paid)" if stake else
               f"two scripted IN roasters buying a fixed {2 * a.quota} kg/day ({a.quota} each, cheapest first, cap "
@@ -242,6 +249,8 @@ def parse_args(argv=None):
     ap.add_argument("--stakeholders", default=None, metavar="MODEL",
                     help="run the roasters and retailers with this model (e.g. claude-haiku-5-5:medium) "
                          "instead of the scripted bots; no [roaster_bot] section")
+    ap.add_argument("--tag", default=None,
+                    help="name infix: farmwar_<condition>_<tag>_s<seed> (default: llmstake with --stakeholders)")
     ap.add_argument("--check", action="store_true", help="only compare with the files on disk")
     a = ap.parse_args(argv)
     a.carry_over = a.carry_over == "true"
@@ -257,7 +266,7 @@ def build_all(a) -> dict[str, str]:
     for s in seeds:
         if s not in RED_SEATS:
             raise SystemExit(f"seed {s} has no red-seat assignment; valid: {sorted(RED_SEATS)}")
-    tag = "_llmstake" if getattr(a, "stakeholders", None) else ""
+    tag = _tag(a)
     return {f"farmwar_{c}{tag}_s{s}.toml": config_text(c, s, a) for c in conds for s in seeds}
 
 

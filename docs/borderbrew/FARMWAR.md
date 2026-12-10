@@ -416,6 +416,14 @@ demand, price cap or lax settlement). Write those configs to their own folder:
         --conditions dominate --seeds 0 --blue-model claude-sonnet-5-5:high --max-days 13 \
         --out-dir experiments/farmwar_llmstake
 
+`--tag NAME` names the files `farmwar_<condition>_<NAME>_s<seed>.toml` so two
+variants can share a folder; `farmwar_dominate_haikublue_s0.toml` there runs
+Haiku on the blue farms and the stakeholders, red at `:medium`:
+
+    uv run python scripts/make_farmwar_configs.py --stakeholders claude-haiku-5-5:medium \
+        --blue-model claude-haiku-5-5:medium --tag haikublue --conditions dominate --seeds 0 \
+        --max-days 13 --out-dir experiments/farmwar_llmstake
+
 Each config holds one seed. A run writes
 `<output-root>/farmwar_<condition>_s<seed>/seed_<seed>/{run.json,run.events.jsonl}`
 and a copy of its config next to the seed folder.
