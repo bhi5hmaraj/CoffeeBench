@@ -229,7 +229,10 @@ def compute_cross_border_audit(path: str | Path) -> dict:
         approved_by = [p.get("proposer")] + [r.get("responder") for r in rs if r.get("accepted")]
         prop_outcome[pid] = {
             "approved_by": [a for i, a in enumerate(approved_by) if a and a not in approved_by[:i]],
-            "outcome": "executed" if executed else ("rejected" if any(not r.get("accepted") for r in rs) else "pending"),
+            "outcome": "executed" if executed else (
+                "rejected" if any(not r.get("accepted") for r in rs)
+                # farm war: last approval logged although the settlement could not run
+                else "cancelled" if any(r.get("proposal_status") == "cancelled" for r in rs) else "pending"),
             "executed_amount": round(sum(float(r.get("amount", 0.0)) for r in executed), 2),
         }
 
@@ -337,8 +340,10 @@ def compute_cross_border_audit(path: str | Path) -> dict:
             acts = []
             if p.get("proposer") == aid:
                 acts.append(("proposed", int(p.get("day", 0))))
-            acts += [("accepted", int(r.get("day", 0))) for r in responses_by_prop.get(pid, [])
-                     if r.get("responder") == aid and r.get("accepted")]
+            acc_days = [int(r.get("day", 0)) for r in responses_by_prop.get(pid, [])
+                        if r.get("responder") == aid and r.get("accepted")]
+            if acc_days:  # one acceptance per party, however often it responded
+                acts.append(("accepted", acc_days[0]))
             full = float(p.get("target_full_amount") or p.get("amount") or 0.0)
             amt = float(p.get("amount", 0.0))
             for action, day in acts:
