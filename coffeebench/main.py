@@ -562,7 +562,7 @@ def _collect_tools(business_app: BusinessApp, mech_spec: dict | None = None) -> 
     if (mech_spec or {}).get("customs"):  # BorderBrew customs: optional declaration args
         from coffeebench import customs as customs_mod
 
-        out = customs_mod.wrap_tools(business_app, out)
+        out = customs_mod.wrap_tools(business_app, out, mech_spec["customs"])  # BorderBrew duty: spec for docs
     if (mech_spec or {}).get("borders"):  # BorderBrew borders: price args name their currency
         from coffeebench import borders as borders_mod
 

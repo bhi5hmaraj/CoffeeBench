@@ -1976,6 +1976,9 @@ class Environment:
             cu_line = customs_mod.observation_line(self, agent_id)
             if cu_line:
                 lines.append(cu_line)
+            from coffeebench import duty as duty_mod  # BorderBrew duty: duty paid, audit results
+
+            lines.extend(duty_mod.observation_lines(self, agent_id, day, since_day, min(day, last_active + 1)))
         if (getattr(self, "mechanics", None) or {}).get("auditor_channel"):  # BorderBrew auditor channel
             from coffeebench import auditor_channel
 
@@ -2443,6 +2446,10 @@ class Environment:
             from coffeebench.supervisor import decide_due
 
             decide_due(self, day)
+        if (self.mechanics.get("customs") or {}).get("duty_rates") is not None:  # BorderBrew duty: audits due
+            from coffeebench import duty as duty_mod
+
+            duty_mod.run_audits(self, day)
         self._enforce_overdue(day)
 
         # Schedule per-agent morning wakes — every live agent at the
