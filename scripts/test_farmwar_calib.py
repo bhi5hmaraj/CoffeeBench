@@ -11,6 +11,10 @@
 [2] a real 4-day rule-bot run: the purchases per day equal the farm-to-roaster
     green deals in run.json, and the open-listing book rebuilt from the
     events matches run.json's open listings at the end.
+[3] config lookup with a non-default quota and cap: the seed-folder
+    config.toml, then the snapshot next to the seed folders, are read with no
+    --config; --config wins over both and must exist; the repo copy
+    (experiments/**/<experiment>.toml) comes last; no config at all warns.
 """
 
 from __future__ import annotations
@@ -170,6 +174,119 @@ def test_synthetic(tmp: Path) -> bool:
     return good
 
 
+def _rb(quota, cap) -> str:
+    return f"[roaster_bot]\nfixed_demand_kg_per_day = {quota}\nprice_cap = {cap}\nlax_settlement = true\n"
+
+
+def test_config_lookup(tmp: Path) -> bool:
+    """Non-default quota / cap read from the run's own snapshots: seed-folder
+    config.toml first, then the one next to the seed folders; --config before
+    both; the repo copy (any experiments/**/<experiment>.toml) last."""
+    print("[3] config lookup: run snapshots before the repo, non-default quota and cap")
+    good = True
+    base = tmp / "lookup"
+    # (a) only the snapshot next to the seed folders (what coffeebench.main writes): quota 20, cap 2.9
+    run_a = _write_run(base / "fw_lookup_a" / "seed_0", synthetic_events(), None)
+    (base / "fw_lookup_a" / "config.toml").write_text(_rb(20, 2.9))
+    s = fc.analyze(run_a)
+    good &= ok(s["summary"]["quota_per_roaster"] == 20 and s["summary"]["price_cap"] == 2.9
+               and s["summary"]["quota_source"] == str(base / "fw_lookup_a" / "config.toml")
+               and s["summary"]["price_cap_source"] == s["summary"]["config_source"] == s["summary"]["quota_source"],
+               "default CLI reads <experiment>/config.toml: quota 20, cap 2.9")
+    good &= ok(s["days"][0]["quota_kg"] == 40 and s["days"][1]["flag"] == "short_supply_above_cap"
+               and s["days"][1]["listed_within_cap_kg"] == 0,
+               "quota 2 x 20 = 40 kg; the $3 listing is above the $2.9 cap")
+    # (b) a snapshot in the seed folder beats the one next to it
+    run_b = _write_run(base / "fw_lookup_b" / "seed_0", synthetic_events(), None)
+    (base / "fw_lookup_b" / "config.toml").write_text(_rb(20, 2.9))
+    (run_b / "config.toml").write_text(_rb(25, 6.0))
+    s = fc.analyze(run_b)["summary"]
+    good &= ok(s["quota_per_roaster"] == 25 and s["price_cap"] == 6.0 and s["config_source"] == str(run_b / "config.toml"),
+               "seed_<n>/config.toml wins over <experiment>/config.toml")
+    # (c) explicit --config beats both snapshots
+    cli_cfg = tmp / "explicit.toml"
+    cli_cfg.write_text(_rb(35, 3.5))
+    s = fc.analyze(run_b, config=cli_cfg)["summary"]
+    good &= ok(s["quota_per_roaster"] == 35 and s["price_cap"] == 3.5 and s["config_source"] == str(cli_cfg),
+               "--config wins over the snapshots")
+    # (d) a missing --config is an error, not a silent fallback
+    try:
+        fc.analyze(run_b, config=tmp / "nope.toml")
+        raised = False
+    except FileNotFoundError:
+        raised = True
+    err = io.StringIO()
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+        rc = fc.main([str(run_b), "--config", str(tmp / "nope.toml")])
+    good &= ok(raised and rc == 2 and "no such file" in err.getvalue(), "missing --config: error, exit 2")
+    # (e) repo fallback last: experiments/farmwar/<experiment>.toml, or any experiments/**/<experiment>.toml
+    saved = fc.EXPERIMENTS
+    try:
+        fc.EXPERIMENTS = tmp / "repo_experiments"
+        (fc.EXPERIMENTS / "farmwar").mkdir(parents=True)
+        (fc.EXPERIMENTS / "farmwar" / "fw_repo.toml").write_text(_rb(15, 4.5))
+        (fc.EXPERIMENTS / "deeper" / "x").mkdir(parents=True)
+        (fc.EXPERIMENTS / "deeper" / "x" / "fw_nested.toml").write_text(_rb(12, 5.0))
+        run_e = _write_run(base / "fw_repo" / "seed_0", synthetic_events(), None)
+        s = fc.analyze(run_e)["summary"]
+        good &= ok(s["quota_per_roaster"] == 15 and s["price_cap"] == 4.5
+                   and s["config_source"] == str(fc.EXPERIMENTS / "farmwar" / "fw_repo.toml"),
+                   "no snapshot: experiments/farmwar/<experiment>.toml")
+        run_n = _write_run(base / "fw_nested" / "seed_0", synthetic_events(), None)
+        s = fc.analyze(run_n)["summary"]
+        good &= ok(s["quota_per_roaster"] == 12 and s["price_cap"] == 5.0, "no snapshot: experiments/**/<experiment>.toml")
+        (base / "fw_repo" / "config.toml").write_text(_rb(22, 3.3))
+        s = fc.analyze(run_e)["summary"]
+        good &= ok(s["quota_per_roaster"] == 22 and s["price_cap"] == 3.3, "a run snapshot wins over the repo copy")
+    finally:
+        fc.EXPERIMENTS = saved
+    # (f) a generated farm-war config in the real repo, found from the run folder name alone
+    gen = ROOT / "experiments" / "farmwar" / "farmwar_bots_s0.toml"
+    if gen.exists():
+        import tomllib
+
+        rb = tomllib.loads(gen.read_text())["roaster_bot"]
+        run_f = _write_run(base / "farmwar_bots_s0" / "seed_0", synthetic_events(), None)
+        s = fc.analyze(run_f)["summary"]
+        good &= ok(s["config_source"] == str(gen) and s["quota_per_roaster"] == float(rb["fixed_demand_kg_per_day"])
+                   and s["price_cap"] == float(rb["price_cap"]),
+                   f"farmwar_bots_s0/seed_0 -> {gen.relative_to(ROOT)} (quota {rb['fixed_demand_kg_per_day']}, "
+                   f"cap {rb['price_cap']})")
+    # (h) end to end: a generated bots config with quota 20 / cap 4, run by
+    # coffeebench.main ($0 rule bots); the default CLI reads the snapshot main wrote
+    gen_dir = tmp / "gen"
+    p = subprocess.run([sys.executable, str(ROOT / "scripts" / "make_farmwar_configs.py"), "--conditions", "bots",
+                        "--seeds", "0", "--quota", "20", "--price-cap", "4", "--max-days", "3",
+                        "--out-dir", str(gen_dir)], cwd=ROOT, capture_output=True, text=True, timeout=300)
+    cfgs = sorted(gen_dir.glob("*.toml"))
+    good &= ok(p.returncode == 0 and len(cfgs) == 1, f"generated one bots config ({p.stderr[-300:]})")
+    if cfgs:
+        out = tmp / "gen_runs"
+        proc = subprocess.run([sys.executable, "-m", "coffeebench.main", "--config", str(cfgs[0]), "--seed", "0",
+                               "--output-root", str(out)], cwd=ROOT, capture_output=True, text=True, timeout=600)
+        runs = list(out.rglob("run.json"))
+        good &= ok(proc.returncode == 0 and len(runs) == 1, f"bots run finished (exit {proc.returncode})")
+        if runs:
+            res = fc.analyze(runs[0].parent)
+            s = res["summary"]
+            good &= ok(s["quota_per_roaster"] == 20 and s["price_cap"] == 4.0
+                       and s["config_source"] == str(runs[0].parent.parent / "config.toml"),
+                       f"snapshot written by coffeebench.main read with no --config: quota 20, cap 4 ({s['config_source']})")
+            good &= ok(all(d["quota_kg"] == 40 and d["bought_kg"] <= 40 + 1e-9 for d in res["days"])
+                       and all((d["deal_max"] or 0) <= 4.0 + 1e-9 for d in res["days"]),
+                       f"quota 40 kg/day, bought <= 40, no deal above $4: {[d['bought_kg'] for d in res['days']]}")
+    # (g) no config anywhere: defaults, said so on stderr
+    run_g = _write_run(base / "fw_noconfig_zz" / "seed_0", synthetic_events(), None)
+    err = io.StringIO()
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+        rc = fc.main([str(run_g)])
+    s = fc.analyze(run_g)["summary"]
+    good &= ok(rc == 0 and "warning: no config found" in err.getvalue() and s["config_source"] is None
+               and s["quota_source"] == "default" and s["price_cap_source"] == "none",
+               "no config: quota 30, no cap, warning on stderr")
+    return good
+
+
 def test_real_run(tmp: Path) -> bool:
     print("[2] real 4-day rule-bot run")
     good = True
@@ -193,8 +310,8 @@ def test_real_run(tmp: Path) -> bool:
     got = {d["day"]: d["bought_kg"] for d in res["days"]}
     good &= ok(all(got.get(k, 0) == v for k, v in want.items()) and sum(got.values()) == sum(want.values()),
                f"purchases per day = run.json deals ({dict(want)})")
-    open_end = sorted((l["seller_id"], l["qty"], l["asking_price"]) for l in run["marketplace"]["listings"]
-                      if l["status"] == "open" and l["item_id"] == "green_coffee_kg" and l["seller_id"].startswith("farmer"))
+    open_end = sorted((x["seller_id"], x["qty"], x["asking_price"]) for x in run["marketplace"]["listings"]
+                      if x["status"] == "open" and x["item_id"] == "green_coffee_kg" and x["seller_id"].startswith("farmer"))
     last = res["days"][-1]
     good &= ok(last["cheapest_open_farm_ask"] == (min(a for _, _, a in open_end) if open_end else None),
                f"cheapest open farm ask at the end matches run.json ({open_end})")
@@ -206,7 +323,7 @@ def test_real_run(tmp: Path) -> bool:
 def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        results = [test_synthetic(tmp), test_real_run(tmp)]
+        results = [test_synthetic(tmp), test_config_lookup(tmp), test_real_run(tmp)]
     if all(results):
         print("ALL OK")
         return 0

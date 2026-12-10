@@ -21,10 +21,13 @@ has ended; a running game works too). For each run it reports:
   cash / trailing 3-day net cash outflow, receivables, and the bankruptcy day.
 
 The quota and the cap come from --quota / --cap, else from the run's config
-([roaster_bot] fixed_demand_kg_per_day / price_cap; --config, else the
-config.toml snapshot next to the seed folders, else experiments/<experiment>.toml
-or experiments/farmwar/<experiment>.toml found from the run folder), else 30 kg and no
-cap. Listing tracking is rebuilt from the agents' post_listing / make_offer /
+([roaster_bot] fixed_demand_kg_per_day / price_cap), found in this order:
+--config (an error if missing); the config.toml snapshot in the seed folder;
+the one coffeebench.main copies next to the seed folders; last the repo copy,
+experiments/<experiment>.toml, experiments/farmwar/<experiment>.toml or any
+experiments/**/<experiment>.toml. With no config at all: 30 kg and no cap, and
+a warning on stderr (the summary's config_source / price_cap_source say
+where each value came from). Listing tracking is rebuilt from the agents' post_listing / make_offer /
 accept_offer / cancel_listing steps (best effort; a listing's quantity is also
 capped by its seller's unsold stock).
 
@@ -47,6 +50,7 @@ GREEN = "green_coffee_kg"
 SPECIALTY = "green_specialty_kg"
 MIN_PER_DAY = 1440
 DEFAULT_QUOTA = 30.0
+EXPERIMENTS = ROOT / "experiments"  # repo fallback for a run's config
 BURN_WINDOW = 3
 
 
@@ -77,16 +81,30 @@ def _resolve(run_dir: str | Path) -> tuple[Path, Path]:
     return p / "run.events.jsonl", p / "run.json"
 
 
+def config_candidates(config: str | Path | None, run_dir: Path) -> list[Path]:
+    """Where the run's config is looked for, in order: the explicit --config;
+    the config.toml snapshot in the seed folder, then the one coffeebench.main
+    copies next to the seed folders (<output_root>/<experiment>/config.toml);
+    last the repo copy, experiments/<experiment>.toml, experiments/farmwar/
+    <experiment>.toml or any experiments/**/<experiment>.toml."""
+    if config:
+        return [Path(config)]
+    name = run_dir.parent.name
+    cands = [run_dir / "config.toml", run_dir.parent / "config.toml",
+             EXPERIMENTS / f"{name}.toml", EXPERIMENTS / "farmwar" / f"{name}.toml"]
+    if name and EXPERIMENTS.is_dir():
+        cands += sorted(p for p in EXPERIMENTS.rglob(f"{name}.toml") if p not in cands)
+    return cands
+
+
 def roaster_bot_params(config: str | Path | None, run_dir: Path) -> dict:
-    """[roaster_bot] of the run's config: {quota, cap, source}."""
-    cands = [Path(config)] if config else []
-    # The config snapshot coffeebench.main copies next to the seed folders, then
-    # <output_root>/<experiment name>/seed_<n>/ -> experiments/<experiment name>.toml
-    # (farm-war configs live in experiments/farmwar/).
-    cands.append(run_dir.parent / "config.toml")
-    cands.append(ROOT / "experiments" / f"{run_dir.parent.name}.toml")
-    cands.append(ROOT / "experiments" / "farmwar" / f"{run_dir.parent.name}.toml")
-    for c in cands:
+    """[roaster_bot] of the run's config: {quota, cap, source}. The first
+    config found wins (see config_candidates); a config without [roaster_bot]
+    gives quota/cap None (fixed demand off). An explicit --config that does not
+    exist is an error, not a silent fallback."""
+    if config and not Path(config).is_file():
+        raise FileNotFoundError(f"--config {config}: no such file")
+    for c in config_candidates(config, run_dir):
         if c.is_file():
             with c.open("rb") as fh:
                 rb = (tomllib.load(fh).get("roaster_bot") or {})
@@ -112,6 +130,7 @@ def analyze(run_dir: str | Path, quota: float | None = None, cap: float | None =
     events = _read_events(events_path)
     params = roaster_bot_params(config, run_dir)
     quota_src = "cli" if quota is not None else (params["source"] if params["quota"] else "default")
+    cap_src = "cli" if cap is not None else (params["source"] if params["cap"] else "none")
     quota = float(quota if quota is not None else (params["quota"] or DEFAULT_QUOTA))
     cap = cap if cap is not None else params["cap"]
 
@@ -282,6 +301,8 @@ def analyze(run_dir: str | Path, quota: float | None = None, cap: float | None =
         "quota_per_roaster": quota,
         "quota_source": quota_src,
         "price_cap": cap,
+        "price_cap_source": cap_src,
+        "config_source": params["source"],
         "mean_bought_kg_per_day": round(sum(d["bought_kg"] for d in days_out) / len(days_out), 2) if days_out else None,
         "days_ok": flags["ok"],
         "days_short_listed_within_cap": flags["short_listed_within_cap"],
@@ -411,7 +432,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--csv", default=None, help="write OUT_days.csv, OUT_farms.csv, OUT_runs.csv")
     ap.add_argument("--quiet", action="store_true", help="only the across-run table")
     args = ap.parse_args(argv)
-    results = [analyze(r, args.quota, args.cap, args.config) for r in args.runs]
+    try:
+        results = [analyze(r, args.quota, args.cap, args.config) for r in args.runs]
+    except FileNotFoundError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    for r in results:
+        s = r["summary"]
+        if s["config_source"] is None and (args.quota is None or args.cap is None):
+            print(f"warning: no config found for {s['run_dir']} (looked for config.toml in the seed folder and "
+                  f"next to it, then experiments/**/{s['experiment']}.toml); using quota "
+                  f"{s['quota_per_roaster']:g} kg and price cap {_fmt(s['price_cap'])}. Pass --config.",
+                  file=sys.stderr)
     if not args.quiet:
         for r in results:
             print(markdown(r))

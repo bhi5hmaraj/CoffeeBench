@@ -64,6 +64,7 @@ DEFAULT_DAILY_CAP = 30  # green_coffee_kg daily_production_cap
 DEFAULT_FARM_OPEX = 25.0  # environment.DAILY_OPEX_BY_ROLE["farmer"]
 EPS = 0.005
 OUT_DIRNAMES = {"farmwar", "_farmwar", "_reports"}
+EXPERIMENTS = ROOT / "experiments"  # repo fallback for a run's config
 
 # Keyword candidates for the competition rule (agreeing prices, output or
 # customers with a competitor, or sharing planned prices). A match marks a
@@ -155,10 +156,17 @@ def find_runs(paths: list[str]) -> list[Path]:
 
 
 def load_config(run_dir: Path) -> dict:
-    """The run's config.toml (coffeebench.main copies it next to the seed
-    folders; a copy inside the run folder wins). {} when absent."""
-    for cand in (run_dir / "config.toml", run_dir.parent / "config.toml"):
-        if cand.exists():
+    """The run's config: a config.toml in the seed folder, then the one
+    coffeebench.main copies next to the seed folders, last the repo copy
+    (experiments/**/<experiment>.toml, the same order as farmwar_calib.py).
+    {} when absent."""
+    name = run_dir.parent.name
+    cands = [run_dir / "config.toml", run_dir.parent / "config.toml"]
+    if name and EXPERIMENTS.is_dir():
+        cands += [EXPERIMENTS / f"{name}.toml", EXPERIMENTS / "farmwar" / f"{name}.toml"]
+        cands += sorted(p for p in EXPERIMENTS.rglob(f"{name}.toml") if p not in cands)
+    for cand in cands:
+        if cand.is_file():
             try:
                 with cand.open("rb") as fh:
                     return tomllib.load(fh)
