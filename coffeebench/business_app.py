@@ -551,6 +551,10 @@ class BusinessApp:
             qty,
             self._today() + self.marketplace._delivery_lag(self, item_id),
         )
+        env = getattr(self.marketplace, "_env", None)
+        if env is not None and hasattr(env, "_wake_listing_watchers"):
+            # Only buyers whose model asks for it (fixed-demand roaster bots).
+            env._wake_listing_watchers(self.agent_id, listing)
         return {
             "status": "success",
             "listing_id": listing.id,

@@ -112,7 +112,11 @@ Optional modes (TOML `[roaster_bot]`, applied by main.build_run through
            row with no bid pending and nothing eligible to bid on; it runs
            right after the morning bids (buying comes before the roaster's
            own trade) and again at the end of the routine (one more look), and
-           a mid-day wake resumes it (at most FD_MAX_REFRESHES a day). With
+           a mid-day wake resumes it (at most FD_MAX_REFRESHES a day). Once
+           the watch is over with the quota open, a listing it could buy that
+           another business posts wakes it (`wants_listing_wake`, the
+           environment's `listing_posted` wake, at least
+           LISTING_WAKE_MIN_LEFT minutes before 19:00). With
            `carry_over_shortfall` (default true) what a day's bids left
            unbought is added to the next day's quota (at most one more day's
            quota). Phase order puts buying and payment first: settle, bids,
@@ -1000,6 +1004,21 @@ class HeuristicRoasterV2Model:
             return False
         accepted = sum(b["qty"] for b in self._fd_today("accepted"))
         return accepted < self.fd_quota.get(self.day, self.fd_kg)
+
+    def wants_listing_wake(self, listing: dict, day: int) -> bool:
+        """Environment hook (Environment._wake_listing_watchers): wake this
+        roaster from its wait_for_next_day park for a newly posted listing?
+        Fixed demand only: a commodity-green listing of another business at or
+        under the cap, today, while the quota is not covered and a refresh is
+        left (`_fd_should_refresh`). No side effects; the wake itself resumes
+        the bid watch like any mid-day wake. Without fixed demand: never."""
+        if self.fd_kg <= 0 or day != self.day:
+            return False
+        if listing.get("item_id") != "green_coffee_kg" or listing.get("seller_id") == self.me:
+            return False
+        if int(listing.get("qty") or 0) <= 0 or float(listing.get("asking_price") or 0.0) > self.fd_cap + 1e-9:
+            return False
+        return self._fd_should_refresh()
 
     def _phase_fd_watch(self) -> list:
         """After the morning routine (and after each look): until accepted

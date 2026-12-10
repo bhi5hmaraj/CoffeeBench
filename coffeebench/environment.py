@@ -49,6 +49,11 @@ from coffeebench.typings import Deal
 # actions/agent/day, more than any reasonable agent's day-plan.
 BUSINESS_HOURS_START = 9 * 60  # 09:00 — 540 minutes since midnight
 BUSINESS_HOURS_END = 19 * 60  # 19:00 — 1140 minutes since midnight
+# A buyer parked by wait_for_next_day is woken for a newly posted listing only
+# if its model asks for it (`wants_listing_wake`; the fixed-demand roaster bot)
+# and at least this many minutes of the business day are left: enough to look,
+# bid, and get the seller's answer (4 actions of 30 minutes).
+LISTING_WAKE_MIN_LEFT = 120
 # 10-hour business day × 30-min tool
 # cost = 20 actions/day per agent.
 
@@ -2641,6 +2646,37 @@ class Environment:
             payload={"reason": reason},
         )
 
+    def _wake_listing_watchers(self, seller_id: str, listing) -> None:
+        """Called by BusinessApp.post_listing. A buyer is woken
+        (`listing_posted`) when its model's `wants_listing_wake(listing, day)`
+        returns True and at least LISTING_WAKE_MIN_LEFT minutes of the business
+        day are left. Only the fixed-demand roaster bot ([roaster_bot]
+        fixed_demand_kg_per_day) has that hook, and it says yes only when its
+        bid watch is over and its quota is not covered: parked by
+        wait_for_next_day, or about to park in this same minute (the wake
+        reaches its next step). Every other run dispatches exactly as before."""
+        now = self.time_manager.get_virtual_min()
+        day = now // 1440
+        close = day * 1440 + BUSINESS_HOURS_END
+        if close - now < LISTING_WAKE_MIN_LEFT:
+            return
+        info = None
+        for aid in sorted(self.agents):
+            if aid == seller_id or aid in self._bankrupt_agents:
+                continue
+            wants = getattr(getattr(self.agents[aid], "model", None), "wants_listing_wake", None)
+            if not callable(wants):
+                continue
+            if info is None:
+                info = {"listing_id": listing.id, "seller_id": seller_id, "item_id": listing.item_id,
+                        "qty": int(listing.qty), "asking_price": float(listing.asking_price)}
+            if wants(dict(info), day) is True:
+                self._wake_agent_externally(
+                    aid,
+                    f"listing_posted: {seller_id} listed {info['qty']} {info['item_id']} at "
+                    f"${info['asking_price']:.2f} ({listing.id})",
+                )
+
     def _prepare_agent_step(self, agent_id: str, day: int) -> bool:
         """Pre-LLM-call setup: bankruptcy / cash check, re-inject wake
         observation if pending. Returns True if the agent is ready for
@@ -2739,6 +2775,12 @@ class Environment:
             return
         if action == "wait_for_next_day":
             self._available_at[agent_id] = day_close_at
+            reason = self._pending_wake_reason.get(agent_id)
+            if (reason or "").startswith("listing_posted") and day_close_at - event_vt >= LISTING_WAKE_MIN_LEFT:
+                # A listing wake (#20) that arrived while this step was in
+                # flight (same minute): wake the buyer again now instead of
+                # losing it to the park. No other reason is re-sent.
+                self._wake_agent_externally(agent_id, reason)
             return
         new_vt = event_vt + tool_cost_minutes(action)
         if not hasattr(self, "_busy_until"):

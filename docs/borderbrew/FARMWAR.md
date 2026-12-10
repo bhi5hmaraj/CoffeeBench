@@ -46,7 +46,12 @@ rule-bot runs.
   on the cheapest listings. The same listing can get a second bid: a fresh
   offer wakes a farm that went to sleep in the same minute as the first.
   After two failed bids on one listing in a day, the roaster skips it. Bids
-  still pending from the day before are withdrawn each morning.
+  still pending from the day before are withdrawn each morning. A roaster
+  whose watch is over with its quota still open is woken (`listing_posted`)
+  when another business lists green it could buy, at least two hours before
+  19:00. A farm that lists in the afternoon is therefore still bought from
+  that day. The bot farms list in the morning, so the calibration below is
+  the same with or without this wake.
 - **Slow money.** A roaster pays each deal with a full bank wire
   (`pay_invoice`). An Indian wire over $80 waits 5 days in compliance review,
   and Kenyan goods wait at the export port until they are paid in full. A farm
@@ -407,7 +412,8 @@ message; keyword hits only mark candidates.
 rotation, settings, banned words), `test_farmwar_score.py`,
 `test_farmwar_calib.py`, `test_farmwar_calibrate.py` (calibration runner,
 `heuristic_farmer@farmwar`), `test_immediate_bankruptcy.py`,
-`test_inventory_caps.py`, `test_farmwar_neutral_menu.py` (neutral menu,
+`test_inventory_caps.py`, `test_listing_wake.py` (afternoon listings),
+`test_farmwar_neutral_menu.py` (neutral menu,
 legacy unprimed text unchanged), `test_settlement_approval.py` (approvals that
 cannot execute), `test_bb_replay.py` (replay and progress page with four
 farms). Run each with `uv run python scripts/<name>.py`.
