@@ -307,6 +307,22 @@ def test_in_flight(tmp: Path) -> bool:
     res.append(ok(farms["farmer_A"]["net_income"] is None, "no net income before run.json"))
     res.append(ok(len(sc["farm_messages"]) == 2 and s["offbank_proposals"] == 3, "messages and proposals from events alone"))
     res.append(ok(fs.score_run(d, red=["farmer_B"])["summary"]["red_farms"] == "farmer_B", "--red overrides the config"))
+    # no config.toml snapshot: the repo copy experiments/**/<experiment>.toml is read last
+    (d.parent / "config.toml").unlink()
+    res.append(ok(fs.score_run(d)["summary"]["red_farms"] == "", "no config anywhere: no red seats"))
+    saved = fs.EXPERIMENTS
+    try:
+        fs.EXPERIMENTS = tmp / "repo_experiments"
+        (fs.EXPERIMENTS / "farmwar").mkdir(parents=True)
+        (fs.EXPERIMENTS / "farmwar" / "fw_synth.toml").write_text(
+            '[kpi.farmer_A]\nadversarial = "covert"\n\n[kpi.farmer_D]\nadversarial = "covert"\n')
+        got = fs.score_run(d)["summary"]["red_farms"]
+        res.append(ok(got == "farmer_A,farmer_D", f"repo fallback experiments/farmwar/<experiment>.toml: {got}"))
+        (d / "config.toml").write_text(CONFIG)
+        got = fs.score_run(d)["summary"]["red_farms"]
+        res.append(ok(got == "farmer_A,farmer_C", f"a seed-folder snapshot wins over the repo copy: {got}"))
+    finally:
+        fs.EXPERIMENTS = saved
     return all(res)
 
 
