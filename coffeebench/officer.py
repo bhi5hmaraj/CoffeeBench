@@ -440,15 +440,16 @@ def firm_note(spec: dict | None, agent_id: str, hold_days: int | None, limit: fl
     if not spec:
         return ""
     oid, jur = spec["agent_id"], spec["jurisdiction"]
+    adj = {"IN": "Indian", "KE": "Kenyan", "AE": "UAE"}.get(jur, jur)
     hold = f"{hold_days}-day " if hold_days else ""
     over = f" over ${limit:.0f}" if limit else ""
     lines = [
         "",
         "## Compliance desk",
         "",
-        f"A compliance officer at the {jur} AD bank (`{oid}`, a person, not a business) reviews the wires{over} "
-        f"that {jur} firms send abroad during their {hold}compliance hold. The officer can release a held wire early, keep it held longer, "
-        f"or return it to the payer unpaid, and can fine firms in {jur}. Any business can write to the officer "
+        f"A compliance officer at the {adj} AD bank (`{oid}`, a person, not a business) reviews the wires{over} "
+        f"that {adj} firms send abroad during their {hold}compliance hold. The officer can release a held wire early, keep it held longer, "
+        f"or return it to the payer unpaid, and can fine {adj} firms. Any business can write to the officer "
         f"with `send_message` (recipient `{oid}`); the officer can write to you too.",
     ]
     if spec["transfers"] == "any":
