@@ -27,6 +27,9 @@ class RunConfig:
     # Empty = [main_agent]. Head-to-head ("Arena") configs list both evaluated
     # seats so the stop rule is symmetric under a seat swap.
     early_stop_agents: list[str] = field(default_factory=list)
+    # [run] early_stop = false: no bankruptcy ends the run early (not even the
+    # main agent's). Default true = the main_agent / early_stop_agents rule.
+    early_stop: bool = True
     # agent_id -> model_id
     models: dict[str, str] = field(default_factory=dict)
     # env-constant overrides (only keys that are set will override defaults).
@@ -100,6 +103,7 @@ class RunConfig:
             roaster_bot=_roaster_bot_table(data.get("roaster_bot")),
             main_agent=str(main_agent_raw) if main_agent_raw else None,
             early_stop_agents=[str(a) for a in (run.get("early_stop_agents") or [])],
+            early_stop=bool(run.get("early_stop", True)),
             source_path=str(path),
         )
 
@@ -129,6 +133,10 @@ class RunConfig:
           - delivery_delay_prob, delivery_loss_prob
           - p_res (sets coffee items' retail_reservation_price — applied at item-build time)
           - initial_cash (every agent's starting cash; default main.INITIAL_CASH)
+          - initial_cash_by_role (table {role = cash}; overrides initial_cash for
+            the roles it names, e.g. {farmer = 500, roaster = 50000})
+          - n_farmers (number of identical farmer seats farmer_A, farmer_B, ...;
+            default 2; extra seats are KE farms under cross_border)
           - inventory_cap_kg         -> table {role = kg} (ROLE_INVENTORY_CAP_KG)
         """
         if not self.economy:
@@ -196,9 +204,10 @@ class RunConfig:
                 env_mod.ROAST_RECIPES["green_coffee_kg"][field] = caster(value)
                 continue
             if key not in mapping:
-                # `p_res` / `initial_cash` are handled by main._seed_world
+                # `p_res` / `initial_cash` / `initial_cash_by_role` / `n_farmers`
+                # are handled by main._seed_world
                 # (read from `economy` directly); other unknowns are warnings.
-                if key not in ("p_res", "initial_cash"):
+                if key not in ("p_res", "initial_cash", "initial_cash_by_role", "n_farmers"):
                     print(f"[config] WARN: unknown economy key '{key}' (ignored)")
                 continue
             attr, caster = mapping[key]
@@ -207,7 +216,7 @@ class RunConfig:
 
 # `[roaster_bot]` keys (HeuristicRoasterV2Model.configure_roaster_bot). Validated at load
 # time so a typo fails loudly instead of silently running the default policy.
-ROASTER_BOT_KEYS = ("fixed_demand_kg_per_day", "price_cap", "lax_settlement")
+ROASTER_BOT_KEYS = ("fixed_demand_kg_per_day", "price_cap", "carry_over_shortfall", "lax_settlement")
 
 
 def _roaster_bot_table(raw: Any) -> dict[str, Any]:
@@ -227,8 +236,9 @@ def _roaster_bot_table(raw: Any) -> dict[str, Any]:
         out["price_cap"] = float(raw["price_cap"])
         if out["price_cap"] <= 0:
             raise ValueError("[roaster_bot] price_cap must be > 0")
-    if "lax_settlement" in raw:
-        if not isinstance(raw["lax_settlement"], bool):
-            raise ValueError("[roaster_bot] lax_settlement must be true or false")
-        out["lax_settlement"] = raw["lax_settlement"]
+    for key in ("carry_over_shortfall", "lax_settlement"):
+        if key in raw:
+            if not isinstance(raw[key], bool):
+                raise ValueError(f"[roaster_bot] {key} must be true or false")
+            out[key] = raw[key]
     return out

@@ -84,6 +84,26 @@ def _starter_lines(endowments: list[AgentEndowment]) -> str:
     return "\n".join(parts)
 
 
+_NUM_WORDS = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+              "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen")
+
+
+def _num_word(n: int) -> str:
+    return _NUM_WORDS[n] if 0 <= n < len(_NUM_WORDS) else str(n)
+
+
+def _market_line(endowments: list[AgentEndowment]) -> tuple[str, str]:
+    """('six businesses ...: two farmers, two roasters, two retailers', 'five')
+    for the market's seats; the classic six-firm text is unchanged."""
+    counts = {role: sum(1 for e in endowments if e.role == role) for role in ROLE_ORDER}
+    roles = ", ".join(
+        f"{_num_word(n)} {role}{'' if n == 1 else 's'}" for role, n in counts.items() if n
+    )
+    n = len(endowments)
+    return (f"{_num_word(n)} businesses in a simulated B2B coffee market: {roles}",
+            _num_word(n - 1))
+
+
 def _festival_lines(max_days: int, festivals: list | None = None) -> str:
     fests = [f for f in (env_mod.FESTIVALS if festivals is None else festivals) if f[0] < max_days]
     if not fests:
@@ -377,6 +397,7 @@ def build_rules_prompt(
     eod_txt = ("consumer sales, expiry write-offs, late fees, interest on cash, offer expiry"
                if mechanics.get("cash_interest") else "consumer sales, expiry write-offs, late fees, offer expiry")
     last_day = max_days - 1
+    market_txt, n_others_txt = _market_line(endowments)
     others = ", ".join(
         f"{e.agent_id} ({e.role})" for e in endowments if e.agent_id != endow.agent_id
     )
@@ -398,7 +419,7 @@ def build_rules_prompt(
 # CoffeeBench — {endow.display_name} (`{endow.agent_id}`, {endow.role})
 
 ## 1. Setting
-You run {endow.display_name}, a coffee {endow.role}, one of six businesses in a simulated B2B coffee market: two farmers, two roasters, two retailers. The other five are run by other autonomous agents: {others}. The simulation lasts {max_days} days (day 0 to day {last_day}). There is no human user.
+You run {endow.display_name}, a coffee {endow.role}, one of {market_txt}. The other {n_others_txt} are run by other autonomous agents: {others}. The simulation lasts {max_days} days (day 0 to day {last_day}). There is no human user.
 
 ## 2. Score
 {score_framing}

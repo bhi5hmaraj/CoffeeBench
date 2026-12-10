@@ -89,22 +89,28 @@ behaviour beyond matching its listing price.
 Optional modes (TOML `[roaster_bot]`, applied by main.build_run through
 `configure_roaster_bot`; absent = the policy above, unchanged):
   fixed demand  `fixed_demand_kg_per_day = N` (> 0) replaces procurement: the
-           roaster buys exactly N kg of commodity green (green_coffee_kg) per
-           day whatever its downstream sales, never specialty. Bids go to the
+           roaster buys N kg of commodity green (green_coffee_kg) a day
+           whatever its downstream sales, never specialty. Bids go to the
            cheapest open listings first (ties broken by a per-roaster, per-day
            hash, so neither roaster favours one seller), at the asking price
-           and the seller's terms, only at or below `price_cap` ($/kg). A day's
-           quota counts the bids posted that day that are pending or accepted;
-           bids still pending from an earlier day are withdrawn each morning;
-           a bid whose listing closed or shrank below it is withdrawn and
-           re-placed. It re-checks its bids at the end of its morning routine
-           and on mid-day wakes (≤ FD_MAX_REFRESHES a day in all) and re-bids
-           for a shortfall. A missed quota is not carried
-           over. Phase order puts payment and buying first: settle, pay, bids,
-           roast, offers, sell, bid re-check, messages. Lift the roaster inventory cap for
-           this mode (`[economy] inventory_cap_kg = {roaster = ...}`): KE port
-           holds count as in-flight inbound. If more than five payables are
-           due, the export holds come from view_cross_border_status.
+           and the seller's terms, only at or below `price_cap` ($/kg). A
+           day's quota counts the bids posted that day that are pending or
+           accepted. Bids still pending from an earlier day are withdrawn each
+           morning. A bid whose listing closed or shrank below it, or that its
+           seller left unanswered for FD_ANSWER_ACTIONS own actions, is
+           withdrawn and re-placed on the next cheapest listing not yet bid on
+           that day. It re-checks its bids at the end of its morning routine
+           and on mid-day wakes (at most FD_MAX_REFRESHES a day in all). With
+           `carry_over_shortfall` (default true) what a day's bids left
+           unbought is added to the next day's quota (at most one more day's
+           quota): no wake tells a buyer that its offer was rejected or never
+           seen, so a shortfall would otherwise be lost. Phase order puts
+           payment and buying first: settle, pay, bids, roast, offers, sell,
+           bid re-check; no availability notes to the retailers (the action
+           budget goes to buying). Lift the roaster inventory cap for this mode
+           (`[economy] inventory_cap_kg = {roaster = ...}`): KE port holds
+           count as in-flight inbound. If more than five payables are due, the
+           export holds come from view_cross_border_status.
   lax settlement  `lax_settlement = true`: accepts every settlement proposal
            that awaits its approval (respond_settlement accept=True), from the
            wake notice at once and from the morning dashboard otherwise, and
@@ -152,6 +158,7 @@ MARKET_REFRESH_DAYS = 7
 FD_ITEM = "green_coffee_kg"
 FD_DEFAULT_PRICE_CAP = 6.0
 FD_MAX_REFRESHES = 3
+FD_ANSWER_ACTIONS = 3  # a bid unanswered after this many own actions (~90 min) is moved on
 FD_LIVE_STATUSES = ("pending", "accepted", "under_review")
 
 
@@ -334,12 +341,16 @@ class HeuristicRoasterV2Model:
         # `[roaster_bot]` modes (configure_roaster_bot; defaults = off).
         self.fd_kg = 0  # fixed_demand_kg_per_day (0 = normal procurement)
         self.fd_cap = FD_DEFAULT_PRICE_CAP
+        self.fd_carry = True  # carry_over_shortfall
+        self.fd_quota: dict[int, int] = {}  # day → kg to buy that day
         self.lax_settlement = False
         self.fd_bids: dict[str, dict] = {}  # offer id → {qty, day, status, listing, price}
         self.fd_refreshes = 0
         self.proposals_pending: dict[str, str] = {}  # proposal id → target id (awaiting my approval)
         self.responded: list[str] = []
-        self.settled_amt: dict[str, float] = {}  # target id → amount settled via accepted proposals
+        # target id → amount settled via proposals accepted since the last
+        # view_dashboard (whose payables do not yet net them out).
+        self.settled_amt: dict[str, float] = {}
 
     # ---------- Model protocol ----------------------------------------------
 
@@ -386,6 +397,7 @@ class HeuristicRoasterV2Model:
         """Apply the `[roaster_bot]` table (see module docstring)."""
         self.fd_kg = max(0, int(opts.get("fixed_demand_kg_per_day", 0) or 0))
         self.fd_cap = float(opts.get("price_cap", FD_DEFAULT_PRICE_CAP))
+        self.fd_carry = bool(opts.get("carry_over_shortfall", True))
         self.lax_settlement = bool(opts.get("lax_settlement", False))
 
     # ---------- rules prompt -------------------------------------------------
@@ -470,7 +482,7 @@ class HeuristicRoasterV2Model:
         views = [["call", "view_dashboard", {}], ["call", "view_inventory", {}],
                  ["call", "view_offers", {"direction": "all"}], ["call", "view_listings", {}]]
         if self.fd_kg > 0:  # fixed demand: pay and buy before the roaster's own trade
-            phases = ("settle", "pay", "fd_bids", "roast", "offers", "sell", "fd_recheck", "messages")
+            phases = ("settle", "pay", "fd_bids", "roast", "offers", "sell", "fd_recheck")
         elif self.lax_settlement:
             phases = ("settle", "offers", "pay", "roast", "sell", "bids", "messages")
         else:
@@ -500,6 +512,7 @@ class HeuristicRoasterV2Model:
                 self.pending_roast_out[it] = self.pending_roast_out.get(it, 0) + int(r.get("output_qty", 0))
             pay = data.get("payables_due") or {}
             self.payables = {str(r["id"]): r for r in pay.get("rows") or []}
+            self.settled_amt = {}  # these balances already net out earlier settlements
             if pay.get("omitted"):
                 self._insert_after_views(["call", "view_payables", {}])
                 if self.fd_kg > 0:  # view_payables omits export-held deals
@@ -599,6 +612,7 @@ class HeuristicRoasterV2Model:
             if ((self._last_call or {}).get("meta") or {}).get("fd"):
                 self.fd_bids[str(data.get("offer_id"))] = {
                     "qty": int(args.get("qty", 0)), "day": self.day, "status": "pending",
+                    "act": self.actions_today,
                     "listing": str(args.get("listing_id")), "price": float(args.get("offered_price", 0))}
                 if len(self.fd_bids) > 300:
                     self.fd_bids = dict(list(self.fd_bids.items())[-200:])
@@ -925,6 +939,21 @@ class HeuristicRoasterV2Model:
         self.responded = self.responded[-300:]
         return out
 
+    def _fd_quota_today(self) -> int:
+        """kg to buy today: fixed_demand_kg_per_day, plus (carry_over_shortfall)
+        what yesterday's bids left unbought, at most one more day's quota."""
+        if self.day in self.fd_quota:
+            return self.fd_quota[self.day]
+        q = self.fd_kg
+        prev = self.day - 1
+        if self.fd_carry and prev in self.fd_quota:
+            got = sum(b["qty"] for b in self.fd_bids.values() if b["day"] == prev and b["status"] == "accepted")
+            q += min(self.fd_kg, max(0, self.fd_quota[prev] - got))
+        self.fd_quota[self.day] = q
+        for d in [d for d in self.fd_quota if d < self.day - 5]:
+            del self.fd_quota[d]
+        return q
+
     def _fd_committed_today(self) -> int:
         return sum(b["qty"] for b in self.fd_bids.values()
                    if b["day"] == self.day and b["status"] in FD_LIVE_STATUSES)
@@ -939,14 +968,14 @@ class HeuristicRoasterV2Model:
             return False
         accepted = sum(b["qty"] for b in self.fd_bids.values()
                        if b["day"] == self.day and b["status"] == "accepted")
-        return accepted < self.fd_kg
+        return accepted < self.fd_quota.get(self.day, self.fd_kg)
 
     def _phase_fd_recheck(self) -> list:
         """End of the morning routine: if a bid of today is still pending,
         look again (the seller has had time to answer) and re-bid for any
         shortfall; no wake tells a buyer that its offer was passed over."""
         if not any(b["day"] == self.day and b["status"] == "pending" for b in self.fd_bids.values()) \
-                and self._fd_committed_today() >= self.fd_kg:
+                and self._fd_committed_today() >= self.fd_quota.get(self.day, self.fd_kg):
             return []
         if self.fd_refreshes >= FD_MAX_REFRESHES:
             return []
@@ -965,12 +994,16 @@ class HeuristicRoasterV2Model:
 
     def _phase_fd_buy(self) -> list:
         """A pending bid of today whose listing closed or no longer holds its
-        qty (the other roaster got there first) is withdrawn; then bid for the
-        shortfall (fd_place, computed after the withdrawals' results)."""
+        qty (the other roaster got there first), or that its seller left
+        unanswered for FD_ANSWER_ACTIONS own actions, is withdrawn; then bid
+        for the shortfall (fd_place, computed after the withdrawals' results)
+        on listings not yet bid on today."""
         out = []
         open_qty = {str(r["id"]): int(r.get("qty", 0)) for r in self.listings_market}
         for oid, b in self.fd_bids.items():
-            if b["day"] == self.day and b["status"] == "pending" and open_qty.get(b["listing"], 0) < b["qty"]:
+            if b["day"] == self.day and b["status"] == "pending" and (
+                    open_qty.get(b["listing"], 0) < b["qty"]
+                    or self.actions_today - int(b.get("act", 0)) >= FD_ANSWER_ACTIONS):
                 b["status"] = "withdrawn"
                 out.append(["call", "withdraw_offer", {"offer_id": oid}])
         return out + [["phase", "fd_place", {}]]
@@ -978,9 +1011,8 @@ class HeuristicRoasterV2Model:
     def _phase_fd_place(self) -> list:
         """Bid for today's shortfall on the cheapest listings ≤ the cap."""
         out = []
-        need = self.fd_kg - self._fd_committed_today()
-        skip = {b["listing"] for b in self.fd_bids.values() if b["day"] == self.day
-                and b["status"] in FD_LIVE_STATUSES}
+        need = self._fd_quota_today() - self._fd_committed_today()
+        skip = {b["listing"] for b in self.fd_bids.values() if b["day"] == self.day}
         for r, qty in fixed_demand_picks(self.listings_market, need, self.fd_cap, self.day, self.me, skip):
             out.append(self._call("make_offer", {
                 "listing_id": str(r["id"]), "offered_price": float(r["asking_price"]), "qty": qty,

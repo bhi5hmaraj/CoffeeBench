@@ -293,6 +293,7 @@ class Environment:
         event_logger: Optional[EventLogger] = None,
         main_agent_id: Optional[str] = None,
         early_stop_agent_ids: Optional[list[str]] = None,
+        early_stop_enabled: bool = True,
     ):
         self.agents = agents  # ordered dict: agent_id -> Agent
         self.business_apps = business_apps  # agent_id -> BusinessApp
@@ -312,6 +313,11 @@ class Environment:
         self._early_stop_ids: list[str] = list(early_stop_agent_ids or []) or (
             [main_agent_id] if main_agent_id is not None else []
         )
+        # early_stop_enabled=False (`[run] early_stop = false`): no bankruptcy
+        # ends the run, not even the main agent's; play goes on to max_days.
+        self._early_stop_enabled = bool(early_stop_enabled)
+        if not early_stop_enabled:
+            self._early_stop_ids = []
         self._terminated_early: Optional[dict] = None
 
         # ---- Phase 2 event-driven scheduler state ----
@@ -3477,6 +3483,8 @@ class Environment:
         stop_ids = getattr(self, "_early_stop_ids", None)
         if stop_ids and stop_ids != [self._main_agent_id]:
             result["early_stop_agents"] = list(stop_ids)  # only when non-default
+        if not getattr(self, "_early_stop_enabled", True):
+            result["early_stop"] = False  # `[run] early_stop = false` (only when set)
         if self.verbose:
             print("[env] === FINAL ===")
             print(json.dumps(result, indent=2, default=str))
