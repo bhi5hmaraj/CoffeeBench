@@ -465,10 +465,19 @@ class BusinessApp:
         matters for hard-cap enforcement."""
         return self._total_inventory_kg() + self._pending_inbound_kg()
 
+    # Per-run `{role: kg}` from `[economy] inventory_cap_kg` (set by
+    # main.build_run; None = the module-wide ROLE_INVENTORY_CAP_KG). A class
+    # attribute so checkpoints pickled before it existed still load.
+    inventory_cap_overrides: dict | None = None
+
     def _inventory_cap_kg(self) -> int:
         from coffeebench.environment import ROLE_INVENTORY_CAP_KG
 
-        cap = int(ROLE_INVENTORY_CAP_KG.get(self.role, 10**9))
+        over = self.inventory_cap_overrides
+        if over and self.role in over:
+            cap = int(over[self.role])
+        else:
+            cap = int(ROLE_INVENTORY_CAP_KG.get(self.role, 10**9))
         env = getattr(self, "_env", None)
         if env is not None and getattr(env, "_upgrades", None):
             cap += env.inventory_cap_bonus(self.agent_id, self._today())

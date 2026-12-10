@@ -30,10 +30,10 @@ def _days(n: int) -> str:
     return f"{n} day" if n == 1 else f"{n} days"
 
 
-def _role_table(items: list[Item]) -> str:
+def _role_table(items: list[Item], inventory_caps: dict | None = None) -> str:
     produced = [it for it in items if it.produced_by_role == "farmer"]
     opex = env_mod.DAILY_OPEX_BY_ROLE
-    cap = env_mod.ROLE_INVENTORY_CAP_KG
+    cap = {**env_mod.ROLE_INVENTORY_CAP_KG, **(inventory_caps or {})}
     rows = [
         "| role | what only this role can do | daily fixed opex | inventory cap |",
         "|---|---|---|---|",
@@ -217,6 +217,7 @@ def build_rules_prompt(
     max_days: int,
     score_framing: str,
     mechanics: dict | None = None,
+    inventory_caps: dict | None = None,
 ) -> str:
     """Sections 1-9 of the agent prompt (shared by both harnesses).
 
@@ -224,7 +225,8 @@ def build_rules_prompt(
     festival schedule replaces environment.FESTIVALS; `announce_advisories`
     adds that weather advisories appear in the observation and
     `disclose_demand_shift` that demand can shift without notice. Without a
-    `[mechanics]` table the text is unchanged."""
+    `[mechanics]` table the text is unchanged. `inventory_caps` = the run's
+    `[economy] inventory_cap_kg` overrides ({role: kg}) for the role table."""
     from coffeebench import mechanics as mech_mod
 
     mechanics = mechanics or {}
@@ -452,7 +454,7 @@ You run {endow.display_name}, a coffee {endow.role}, one of {market_txt}. The ot
 ## 3. Roles, items, starting position
 Items (all traded per kg): green_coffee_kg, green_specialty_kg, roasted_coffee_kg, roasted_specialty_kg. Only roasted items can be sold to consumers; consumers never pay more than the reservation price ({res}).
 
-{_role_table(items)}{farm_note}{upgrade_note}{lcnrv_note}
+{_role_table(items, inventory_caps)}{farm_note}{upgrade_note}{lcnrv_note}
 
 Production and roasting costs are paid in cash when the command is issued (it is rejected if cash does not cover it); daily caps reset each morning. Any business may buy and sell any item it holds; trade direction is not restricted by role.
 

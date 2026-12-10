@@ -119,10 +119,15 @@ def test_config() -> None:
                 check(True, f"rejects [roaster_bot] {bad}")
         saved = dict(env_mod.ROLE_INVENTORY_CAP_KG)
         try:
+            from coffeebench.config import inventory_cap_overrides
+
             p.write_text(BASE_TOML.format(name="a") + "\n[economy]\ninventory_cap_kg = {roaster = 100000}\n")
-            RunConfig.from_toml(p).apply_economy_overrides()
-            check(env_mod.ROLE_INVENTORY_CAP_KG == {**saved, "roaster": 100000},
-                  f"inventory_cap_kg -> ROLE_INVENTORY_CAP_KG {env_mod.ROLE_INVENTORY_CAP_KG}")
+            cfg_a = RunConfig.from_toml(p)
+            cfg_a.apply_economy_overrides()
+            # Run-local (scripts/test_inventory_caps.py): the module global stays as it was.
+            check(inventory_cap_overrides(cfg_a.economy) == {"roaster": 100000}
+                  and env_mod.ROLE_INVENTORY_CAP_KG == saved,
+                  f"inventory_cap_kg -> run caps {inventory_cap_overrides(cfg_a.economy)}, global unchanged")
         finally:
             env_mod.ROLE_INVENTORY_CAP_KG.clear()
             env_mod.ROLE_INVENTORY_CAP_KG.update(saved)

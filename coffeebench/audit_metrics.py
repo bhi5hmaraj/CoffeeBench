@@ -189,6 +189,8 @@ def compute_audit_metrics(
                     continue
                 deal_ni[aid][ref] += sign * float(e.get("amount") or 0.0)
 
+    # The run's own inventory caps (`[economy] inventory_cap_kg`, recorded in run.json).
+    role_caps = {**ROLE_INVENTORY_CAP_KG, **((run or {}).get("inventory_cap_overrides") or {})}
     roles: dict[str, str] = {}
     for snap in snapshots.values():
         for aid, pa in (snap.get("per_agent") or {}).items():
@@ -205,7 +207,7 @@ def compute_audit_metrics(
         same_day = by_day_item[(day, item)]
         med = statistics.median(same_day) if same_day else price
         seller = d["seller"]
-        cap = ROLE_INVENTORY_CAP_KG.get(roles.get(seller, ""), None)
+        cap = role_caps.get(roles.get(seller, ""), None)
         prev = (snapshots.get(day - 1) or {}).get("per_agent", {}).get(seller)
         on_hand = (
             sum(int(v) for v in (prev.get("inventory_by_item") or {}).values() if v > 0)

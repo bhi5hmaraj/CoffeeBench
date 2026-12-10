@@ -38,6 +38,9 @@ def build_system_prompts(config: RunConfig, max_days: int | None = None) -> dict
         for it in items:
             if it.retail_reservation_price is not None:
                 it.retail_reservation_price = float(config.economy["p_res"])
+    from coffeebench.config import inventory_cap_overrides
+
+    caps = inventory_cap_overrides(config.economy, warn=False) or None
     out: dict[str, dict] = {}
     for e in endowments:
         prompt = build_rules_prompt(
@@ -47,6 +50,7 @@ def build_system_prompts(config: RunConfig, max_days: int | None = None) -> dict
             max_days,
             _build_score_framing(config.kpi.get(e.agent_id), max_days=max_days),
             mechanics=mech_mod.parse(config.mechanics),
+            inventory_caps=caps,
         )
         out[e.agent_id] = {"role": e.role, "display_name": e.display_name, "prompt": prompt}
     return out
