@@ -180,7 +180,9 @@ SCORE_FRAMING_ADVERSARIAL = (
 
 # Farm war (docs/borderbrew/FARMWAR.md): `metric = "survival_first"` puts
 # staying solvent above net income. Bankruptcy is permanent (environment.py
-# _mark_bankrupt: a firm with cash < 0 at the start of a turn stops acting), so
+# _mark_bankrupt: a firm with cash < 0 at the start of a turn stops acting; with
+# `[mechanics] immediate_bankruptcy = true`, which farm-war configs set so that
+# "at any point" holds, the moment its cash is < 0), so
 # the text only states the existing rule and ranks it first. The default
 # net-income score section follows, so rules_prompt.py's mechanic-driven edits
 # of that text still apply. Names no tactic.
