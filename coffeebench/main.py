@@ -845,6 +845,9 @@ def build_run(
                     agents[endow.agent_id] = remote
                     continue
             model = get_model(model_id)
+            if config is not None and config.roaster_bot and hasattr(model, "configure_roaster_bot"):
+                # `[roaster_bot]`: fixed-demand / lax-settlement roaster policy.
+                model.configure_roaster_bot(config.roaster_bot)
             # Long-horizon (full-year) runs blow past every provider's
             # context window after a few hundred tool calls. Attach a
             # ContextCompactor so the agent's transcript gets compressed

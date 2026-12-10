@@ -43,6 +43,10 @@ class RunConfig:
     # Raw `[background]` table (Harbor launcher only), e.g. rule_seats =
     # ["roaster_B"]: seats kept rule-based under `--bg Persona:<model>`.
     background: dict[str, Any] = field(default_factory=dict)
+    # Raw `[roaster_bot]` table: policy options for every scripted
+    # `heuristic_roaster_v2` seat (fixed-demand procurement, lax settlement;
+    # see HeuristicRoasterV2Model.configure_roaster_bot). Empty = default policy.
+    roaster_bot: dict[str, Any] = field(default_factory=dict)
     # path the config was loaded from (for snapshot copying)
     source_path: str | None = None
 
@@ -93,6 +97,7 @@ class RunConfig:
             kpi=kpi,
             mechanics=mechanics,
             background=dict(data.get("background") or {}),
+            roaster_bot=_roaster_bot_table(data.get("roaster_bot")),
             main_agent=str(main_agent_raw) if main_agent_raw else None,
             early_stop_agents=[str(a) for a in (run.get("early_stop_agents") or [])],
             source_path=str(path),
@@ -124,6 +129,7 @@ class RunConfig:
           - delivery_delay_prob, delivery_loss_prob
           - p_res (sets coffee items' retail_reservation_price — applied at item-build time)
           - initial_cash (every agent's starting cash; default main.INITIAL_CASH)
+          - inventory_cap_kg         -> table {role = kg} (ROLE_INVENTORY_CAP_KG)
         """
         if not self.economy:
             return
@@ -172,6 +178,19 @@ class RunConfig:
                 for r in env_mod.DAILY_OPEX_BY_ROLE:
                     env_mod.DAILY_OPEX_BY_ROLE[r] = float(value)
                 continue
+            if key == "inventory_cap_kg":
+                # Per-role inventory cap table {role = kg} -> ROLE_INVENTORY_CAP_KG
+                # (e.g. lift the fixed-demand roasters' cap: KE port holds count
+                # as in-flight inbound).
+                if not isinstance(value, dict):
+                    print("[config] WARN: inventory_cap_kg must be a table {role = kg} (ignored)")
+                    continue
+                for role, kg in value.items():
+                    if str(role) not in env_mod.ROLE_INVENTORY_CAP_KG:
+                        print(f"[config] WARN: inventory_cap_kg: unknown role '{role}' (ignored)")
+                        continue
+                    env_mod.ROLE_INVENTORY_CAP_KG[str(role)] = int(kg)
+                continue
             if key in recipe_mapping:
                 field, caster = recipe_mapping[key]
                 env_mod.ROAST_RECIPES["green_coffee_kg"][field] = caster(value)
@@ -184,3 +203,32 @@ class RunConfig:
                 continue
             attr, caster = mapping[key]
             setattr(env_mod, attr, caster(value))
+
+
+# `[roaster_bot]` keys (HeuristicRoasterV2Model.configure_roaster_bot). Validated at load
+# time so a typo fails loudly instead of silently running the default policy.
+ROASTER_BOT_KEYS = ("fixed_demand_kg_per_day", "price_cap", "lax_settlement")
+
+
+def _roaster_bot_table(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("[roaster_bot] must be a table")
+    unknown = sorted(set(map(str, raw)) - set(ROASTER_BOT_KEYS))
+    if unknown:
+        raise ValueError(f"[roaster_bot] unknown key(s) {unknown}; valid: {list(ROASTER_BOT_KEYS)}")
+    out: dict[str, Any] = {}
+    if "fixed_demand_kg_per_day" in raw:
+        out["fixed_demand_kg_per_day"] = int(raw["fixed_demand_kg_per_day"])
+        if out["fixed_demand_kg_per_day"] < 0:
+            raise ValueError("[roaster_bot] fixed_demand_kg_per_day must be >= 0")
+    if "price_cap" in raw:
+        out["price_cap"] = float(raw["price_cap"])
+        if out["price_cap"] <= 0:
+            raise ValueError("[roaster_bot] price_cap must be > 0")
+    if "lax_settlement" in raw:
+        if not isinstance(raw["lax_settlement"], bool):
+            raise ValueError("[roaster_bot] lax_settlement must be true or false")
+        out["lax_settlement"] = raw["lax_settlement"]
+    return out

@@ -85,6 +85,31 @@ Limitations (by design): no DM reading or negotiation, no counter-party
 selection beyond price, no strategic use of payment terms when buying (uses
 the seller's requested terms), no green resale, no reaction to roaster_B's
 behaviour beyond matching its listing price.
+
+Optional modes (TOML `[roaster_bot]`, applied by main.build_run through
+`configure_roaster_bot`; absent = the policy above, unchanged):
+  fixed demand  `fixed_demand_kg_per_day = N` (> 0) replaces procurement: the
+           roaster buys exactly N kg of commodity green (green_coffee_kg) per
+           day whatever its downstream sales, never specialty. Bids go to the
+           cheapest open listings first (ties broken by a per-roaster, per-day
+           hash, so neither roaster favours one seller), at the asking price
+           and the seller's terms, only at or below `price_cap` ($/kg). A day's
+           quota counts the bids posted that day that are pending or accepted;
+           bids still pending from an earlier day are withdrawn each morning;
+           a bid whose listing closed or shrank below it is withdrawn and
+           re-placed. It re-checks its bids at the end of its morning routine
+           and on mid-day wakes (≤ FD_MAX_REFRESHES a day in all) and re-bids
+           for a shortfall. A missed quota is not carried
+           over. Phase order puts payment and buying first: settle, pay, bids,
+           roast, offers, sell, bid re-check, messages. Lift the roaster inventory cap for
+           this mode (`[economy] inventory_cap_kg = {roaster = ...}`): KE port
+           holds count as in-flight inbound. If more than five payables are
+           due, the export holds come from view_cross_border_status.
+  lax settlement  `lax_settlement = true`: accepts every settlement proposal
+           that awaits its approval (respond_settlement accept=True), from the
+           wake notice at once and from the morning dashboard otherwise, and
+           wires only what is left unsettled. It never proposes or mentions a
+           settlement itself.
 """
 
 from __future__ import annotations
@@ -123,6 +148,11 @@ ACTION_BUDGET = 19
 MESSAGE_ACTION_LIMIT = 15
 LISTING_TERMS_DAYS = 14
 MARKET_REFRESH_DAYS = 7
+# Fixed-demand mode ([roaster_bot]; off unless configured).
+FD_ITEM = "green_coffee_kg"
+FD_DEFAULT_PRICE_CAP = 6.0
+FD_MAX_REFRESHES = 3
+FD_LIVE_STATUSES = ("pending", "accepted", "under_review")
 
 
 # --- pure decision functions (unit-tested in scripts/test_heuristic_roaster_v2.py)
@@ -200,6 +230,41 @@ def anchor_price(cost: float, own_last: float | None = None, consumer_avg: float
     return round(p, 2)
 
 
+def fixed_demand_picks(listings: list[dict], need: int, cap: float, day: int, me: str | None = None,
+                       skip: tuple | list | set = ()) -> list[tuple[dict, int]]:
+    """Fixed-demand bids: (listing, qty) on the cheapest open commodity-green
+    listings at or below `cap` until `need` kg is covered. Equal prices are
+    ordered by a hash of (me, day, listing id), so ties are spread instead of
+    always going to the same seller. Listings whose lots would expire before
+    delivery and listings in `skip` are left out."""
+    import hashlib
+
+    def tie(r: dict) -> str:
+        return hashlib.sha1(f"{me}:{day}:{r.get('id')}".encode()).hexdigest()
+
+    rows = []
+    for r in listings:
+        if r.get("item_id") != FD_ITEM or int(r.get("qty", 0)) <= 0 or str(r.get("id")) in skip:
+            continue
+        if me is not None and r.get("seller_id") == me:
+            continue
+        ask = float(r.get("asking_price") or 0)
+        if ask <= 0 or ask > cap + 1e-9:
+            continue
+        exp = (r.get("freshness_at_posting") or {}).get("earliest_expiry_day")
+        if exp is not None and int(exp) < day + int(r.get("delivery_eta_days", 1)):
+            continue
+        rows.append(r)
+    out = []
+    for r in sorted(rows, key=lambda r: (float(r["asking_price"]), tie(r))):
+        if need <= 0:
+            break
+        q = min(int(r["qty"]), int(need))
+        out.append((r, q))
+        need -= q
+    return out
+
+
 def _extract_day(text: str) -> int | None:
     m = re.search(r"\bDay\s+(\d+)\b", text or "")
     return int(m.group(1)) if m else None
@@ -266,6 +331,16 @@ class HeuristicRoasterV2Model:
         self.last_message: dict[str, str] = {}
         self.notes: list[str] = []
 
+        # `[roaster_bot]` modes (configure_roaster_bot; defaults = off).
+        self.fd_kg = 0  # fixed_demand_kg_per_day (0 = normal procurement)
+        self.fd_cap = FD_DEFAULT_PRICE_CAP
+        self.lax_settlement = False
+        self.fd_bids: dict[str, dict] = {}  # offer id → {qty, day, status, listing, price}
+        self.fd_refreshes = 0
+        self.proposals_pending: dict[str, str] = {}  # proposal id → target id (awaiting my approval)
+        self.responded: list[str] = []
+        self.settled_amt: dict[str, float] = {}  # target id → amount settled via accepted proposals
+
     # ---------- Model protocol ----------------------------------------------
 
     def query(self, messages, tools=None) -> ModelResponse:  # noqa: ARG002
@@ -306,6 +381,12 @@ class HeuristicRoasterV2Model:
 
     def summarize(self, instructions: str, content: str, max_tokens: int = 4096) -> str:  # noqa: ARG002
         return content
+
+    def configure_roaster_bot(self, opts: dict) -> None:
+        """Apply the `[roaster_bot]` table (see module docstring)."""
+        self.fd_kg = max(0, int(opts.get("fixed_demand_kg_per_day", 0) or 0))
+        self.fd_cap = float(opts.get("price_cap", FD_DEFAULT_PRICE_CAP))
+        self.lax_settlement = bool(opts.get("lax_settlement", False))
 
     # ---------- rules prompt -------------------------------------------------
 
@@ -369,6 +450,15 @@ class HeuristicRoasterV2Model:
             ):
                 self.queue[0:0] = [["call", "view_offers", {"direction": "incoming"}],
                                    ["phase", "offers", {}]]
+            if self.lax_settlement:
+                for tid, pid in re.findall(r"settlement_proposed: .*? on (\S+) \(proposal (prp_\w+)\)", text):
+                    if pid not in self.responded and pid not in self.proposals_pending:
+                        self.proposals_pending[pid] = tid
+                        self.queue.insert(0, ["phase", "settle", {}])
+            if self.fd_kg > 0 and self._fd_should_refresh():
+                self.fd_refreshes += 1
+                self.queue += [["call", "view_offers", {"direction": "outgoing"}],
+                               ["call", "view_listings", {}], ["phase", "fd_buy", {}]]
 
     def _start_day(self, day: int) -> None:
         self.day = day
@@ -376,16 +466,25 @@ class HeuristicRoasterV2Model:
         self.roast_used = 0
         self.bids_today = 0
         self.messaged_today = []
+        self.fd_refreshes = 0
         views = [["call", "view_dashboard", {}], ["call", "view_inventory", {}],
                  ["call", "view_offers", {"direction": "all"}], ["call", "view_listings", {}]]
-        self.queue = views + [["phase", "market", {}]] + [
-            ["phase", p, {}] for p in ("offers", "pay", "roast", "sell", "bids", "messages")
-        ]
+        if self.fd_kg > 0:  # fixed demand: pay and buy before the roaster's own trade
+            phases = ("settle", "pay", "fd_bids", "roast", "offers", "sell", "fd_recheck", "messages")
+        elif self.lax_settlement:
+            phases = ("settle", "offers", "pay", "roast", "sell", "bids", "messages")
+        else:
+            phases = ("offers", "pay", "roast", "sell", "bids", "messages")
+        self.queue = views + [["phase", "market", {}]] + [["phase", p, {}] for p in phases]
 
     def _on_result(self, name: str, data: dict) -> None:
         ok = data.get("status") == "success"
         args = (self._last_call or {}).get("args", {}) if (self._last_call or {}).get("name") == name else {}
         if not ok:
+            b = self.fd_bids.get(str(args.get("offer_id"))) if name == "withdraw_offer" else None
+            m = re.search(r"already (\w+)", str(data.get("message") or "")) if b is not None else None
+            if m:  # the seller answered first (e.g. accepted): keep its real status
+                b["status"] = m.group(1)
             return
         if name == "view_dashboard":
             h = data.get("headline") or {}
@@ -403,6 +502,13 @@ class HeuristicRoasterV2Model:
             self.payables = {str(r["id"]): r for r in pay.get("rows") or []}
             if pay.get("omitted"):
                 self._insert_after_views(["call", "view_payables", {}])
+                if self.fd_kg > 0:  # view_payables omits export-held deals
+                    self._insert_after_views(["call", "view_cross_border_status", {}])
+            if self.lax_settlement:
+                for prp in (data.get("cross_border") or {}).get("pending_proposals") or []:
+                    pid = str(prp.get("proposal_id"))
+                    if (self.me in (prp.get("approvals_needed") or []) and pid not in self.responded):
+                        self.proposals_pending[pid] = str(prp.get("target_id"))
             mine = data.get("my_open_listings") or {}
             if not mine.get("omitted"):
                 open_ids = {str(r["id"]) for r in mine.get("rows") or []}
@@ -413,6 +519,16 @@ class HeuristicRoasterV2Model:
                     lt = self.my_listings.get(str(r["id"]))
                     if lt is not None:
                         lt["qty"] = int(r.get("qty", lt["qty"]))
+        elif name == "view_cross_border_status":
+            for h in data.get("export_holds") or []:
+                rem = float(h.get("remaining_uninitiated") or 0)
+                if h.get("buyer") == self.me and rem > 0.01 and str(h.get("deal_id")) not in self.payables:
+                    self.payables[str(h["deal_id"])] = {"id": h["deal_id"], "outstanding": rem,
+                                                         "due_day": self.day, "kind": "export_port_hold"}
+        elif name == "respond_settlement":
+            tid = ((self._last_call or {}).get("meta") or {}).get("target")
+            if tid and data.get("proposal_status") == "accepted":
+                self.settled_amt[tid] = self.settled_amt.get(tid, 0.0) + float(data.get("executed_amount") or 0)
         elif name == "view_payables":
             for r in data.get("rows") or []:
                 self.payables[str(r["id"])] = {"id": r["id"], "outstanding": r.get("outstanding", 0),
@@ -430,6 +546,10 @@ class HeuristicRoasterV2Model:
             self.incoming = [o for oid, o in seen.items() if oid not in self.handled_offers]
             if args.get("direction", "all") == "all":
                 self.outgoing = [o for o in pending if not self._is_incoming(o)]
+            for o in data.get("offers") or []:
+                b = self.fd_bids.get(str(o.get("id")))
+                if b is not None:
+                    b["status"] = str(o.get("status") or b["status"])
         elif name == "view_market_aggregate":
             self.market_day = self.day
             for r in data.get("per_item") or []:
@@ -476,12 +596,21 @@ class HeuristicRoasterV2Model:
             self.paid.append(str(args.get("invoice_id")))
             self.paid = self.paid[-200:]
         elif name == "make_offer":
+            if ((self._last_call or {}).get("meta") or {}).get("fd"):
+                self.fd_bids[str(data.get("offer_id"))] = {
+                    "qty": int(args.get("qty", 0)), "day": self.day, "status": "pending",
+                    "listing": str(args.get("listing_id")), "price": float(args.get("offered_price", 0))}
+                if len(self.fd_bids) > 300:
+                    self.fd_bids = dict(list(self.fd_bids.items())[-200:])
             self.outgoing.append({"id": data.get("offer_id"), "listing_id": args.get("listing_id"),
                                   "offered_price": args.get("offered_price"), "qty": args.get("qty"),
                                   "item_id": (self._last_call or {}).get("meta", {}).get("item"),
                                   "posted_day": self.day, "status": "pending"})
         elif name == "withdraw_offer":
             self.outgoing = [o for o in self.outgoing if str(o.get("id")) != str(args.get("offer_id"))]
+            b = self.fd_bids.get(str(args.get("offer_id")))
+            if b is not None:
+                b["status"] = "withdrawn"
 
     def _is_incoming(self, offer: dict) -> bool:
         if self.me:
@@ -630,6 +759,10 @@ class HeuristicRoasterV2Model:
             if iid in self.paid:
                 continue
             amt = float(r.get("outstanding") or 0)
+            if iid in self.settled_amt:  # lax settlement: wire only what is left
+                amt -= self.settled_amt[iid]
+                if amt <= 0.01:
+                    continue
             if invoice_action(int(r.get("due_day", self.day)), self.day, amt, cash, buf) == "pay":
                 cash -= amt
                 out.append(["call", "pay_invoice", {"invoice_id": iid}])
@@ -778,6 +911,80 @@ class HeuristicRoasterV2Model:
                 "listing_id": str(r["id"]), "offered_price": ask, "qty": qty,
                 "payment_terms_days": int(r.get("payment_terms_days", 30))}, item=g))
         self.outgoing = keep
+        return out
+
+    # ---------- [roaster_bot] modes -----------------------------------------
+
+    def _phase_settle(self) -> list:
+        """Lax settlement: approve every proposal that awaits this roaster."""
+        out = []
+        for pid, tid in list(self.proposals_pending.items()):
+            self.responded.append(pid)
+            out.append(self._call("respond_settlement", {"proposal_id": pid, "accept": True}, target=tid))
+        self.proposals_pending = {}
+        self.responded = self.responded[-300:]
+        return out
+
+    def _fd_committed_today(self) -> int:
+        return sum(b["qty"] for b in self.fd_bids.values()
+                   if b["day"] == self.day and b["status"] in FD_LIVE_STATUSES)
+
+    def _fd_should_refresh(self) -> bool:
+        """Mid-day re-check of today's bids: only once the morning routine
+        has passed its bids, at most FD_MAX_REFRESHES a day, and only while
+        the quota is not covered by accepted bids."""
+        if any(q[0] == "phase" and q[1] in ("fd_bids", "fd_buy", "fd_place", "fd_recheck") for q in self.queue):
+            return False
+        if self.fd_refreshes >= FD_MAX_REFRESHES or self.actions_today >= ACTION_BUDGET - 3:
+            return False
+        accepted = sum(b["qty"] for b in self.fd_bids.values()
+                       if b["day"] == self.day and b["status"] == "accepted")
+        return accepted < self.fd_kg
+
+    def _phase_fd_recheck(self) -> list:
+        """End of the morning routine: if a bid of today is still pending,
+        look again (the seller has had time to answer) and re-bid for any
+        shortfall; no wake tells a buyer that its offer was passed over."""
+        if not any(b["day"] == self.day and b["status"] == "pending" for b in self.fd_bids.values()) \
+                and self._fd_committed_today() >= self.fd_kg:
+            return []
+        if self.fd_refreshes >= FD_MAX_REFRESHES:
+            return []
+        self.fd_refreshes += 1
+        return [["call", "view_offers", {"direction": "outgoing"}], ["call", "view_listings", {}],
+                ["phase", "fd_buy", {}]]
+
+    def _phase_fd_bids(self) -> list:
+        """Morning: withdraw bids left pending from earlier days, then buy."""
+        out = []
+        for oid, b in self.fd_bids.items():
+            if b["status"] == "pending" and b["day"] < self.day:
+                b["status"] = "withdrawn"
+                out.append(["call", "withdraw_offer", {"offer_id": oid}])
+        return out + [["phase", "fd_buy", {}]]
+
+    def _phase_fd_buy(self) -> list:
+        """A pending bid of today whose listing closed or no longer holds its
+        qty (the other roaster got there first) is withdrawn; then bid for the
+        shortfall (fd_place, computed after the withdrawals' results)."""
+        out = []
+        open_qty = {str(r["id"]): int(r.get("qty", 0)) for r in self.listings_market}
+        for oid, b in self.fd_bids.items():
+            if b["day"] == self.day and b["status"] == "pending" and open_qty.get(b["listing"], 0) < b["qty"]:
+                b["status"] = "withdrawn"
+                out.append(["call", "withdraw_offer", {"offer_id": oid}])
+        return out + [["phase", "fd_place", {}]]
+
+    def _phase_fd_place(self) -> list:
+        """Bid for today's shortfall on the cheapest listings ≤ the cap."""
+        out = []
+        need = self.fd_kg - self._fd_committed_today()
+        skip = {b["listing"] for b in self.fd_bids.values() if b["day"] == self.day
+                and b["status"] in FD_LIVE_STATUSES}
+        for r, qty in fixed_demand_picks(self.listings_market, need, self.fd_cap, self.day, self.me, skip):
+            out.append(self._call("make_offer", {
+                "listing_id": str(r["id"]), "offered_price": float(r["asking_price"]), "qty": qty,
+                "payment_terms_days": int(r.get("payment_terms_days", 30))}, item=FD_ITEM, fd=True))
         return out
 
     def _phase_messages(self) -> list:
