@@ -394,6 +394,9 @@ def build_rules_prompt(
         if g
         else ""
     )
+    from coffeebench import quality as quality_mod  # farm war growth loop: coffee quality (§8)
+
+    quality_note = quality_mod.rules_note(mechanics.get("quality"))
     # v2.1: keep the score definition and the §6/§9 texts consistent with the
     # optional accounting / finance mechanics.
     if mechanics.get("cash_interest"):
@@ -505,7 +508,7 @@ Starting position (each item is one lot produced on day 0):
   - no purchases above the reservation price; a price of 0 delists the item;
   - an elastic market pool, whose size falls as the retailers' sales-weighted price rises, is {pool_verb} between the retailers by price and by a hidden brand-loyalty multiplier per retailer (fixed for the run); price-shopping customers who find a retailer sold out buy at the other retailer instead;
   - each retailer pricing an item at or below its reservation price also gets a small fixed daily floor of regular customers for it;
-  - demand is higher during the public festival window(s): {_festival_lines(max_days, festivals)} (size of the increase not disclosed).{demand_note}{pattern_note}{growth_note}
+  - demand is higher during the public festival window(s): {_festival_lines(max_days, festivals)} (size of the increase not disclosed).{demand_note}{pattern_note}{growth_note}{quality_note}
 
 ## 9. Time
 - Business hours are 09:00–19:00. Each simulation action costs 30 virtual minutes (`coffee wait_for_next_day` costs 0), so at most 20 actions per day. All businesses act concurrently on the same virtual clock; listings, offers, deals and messages carry `Day N, HH:MM` timestamps.

@@ -590,6 +590,9 @@ class BusinessApp:
         if ratings_on:  # verified ratings: the seller's stars + on-time delivery record
             for r in out:
                 r["seller_rating"] = ratings_mod.seller_badge(self._env, r["seller_id"])
+        from coffeebench import quality as quality_mod
+
+        quality_mod.annotate_listings(self, out)  # [mechanics.quality]: seller_avg_quality
         return {
             "status": "success",
             "count": len(out),
@@ -1027,6 +1030,10 @@ class BusinessApp:
                 for r in env._pending_roasting
                 if r["agent_id"] == self.agent_id
             ]
+        if (getattr(env, "mechanics", None) or {}).get("quality"):  # farm war: coffee quality
+            from coffeebench import quality as quality_mod
+
+            out["quality"] = quality_mod.dashboard(self)
         if self.role == "retailer":
             sales: dict[str, dict] = {}
             for s in getattr(env, "consumer_sales_log", []) or []:
@@ -1076,6 +1083,9 @@ class BusinessApp:
             for k, q in sorted(self.inventory.items())
             if item_id is None or k == item_id
         }
+        from coffeebench import quality as quality_mod
+
+        quality_mod.annotate_totals(self, totals)  # [mechanics.quality]: avg_quality per item
         return {
             "status": "success",
             "today": today,
@@ -1836,6 +1846,10 @@ class BusinessApp:
                 "ready_day": ready_day,
             }
         )
+        if (getattr(env, "mechanics", None) or {}).get("quality"):  # farm war: pin the green's quality
+            from coffeebench import quality as quality_mod
+
+            quality_mod.on_roast_started(env, self.agent_id, green_item_id, env._pending_roasting[-1])
         if self._record_truth is not None:
             self._record_truth(
                 self.agent_id,
@@ -3315,6 +3329,19 @@ class BusinessApp:
                 "reimbursement_invoice_id": reimb_invoice_id,
                 **credit_res,
             }
+
+    # ===== TOOLS — farm war coffee quality ([mechanics.quality]) =====
+    def invest_in_quality(self, amount: float) -> dict:
+        """Invest in your farm's green-coffee quality (farmer only; see Coffee
+        quality in §8). Pays `amount` USD now (booked as an operating expense);
+        your quality score rises from a few days later, up to the cap.
+
+        Args:
+            amount: USD to spend.
+        """
+        from coffeebench import quality as quality_mod
+
+        return quality_mod.invest(self, amount)
 
     def view_trial_balance(self, period: str = "current") -> dict:
         """Show your ledger accounts, from which the score is computed
