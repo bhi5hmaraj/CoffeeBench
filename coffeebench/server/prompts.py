@@ -32,6 +32,7 @@ def build_system_prompts(config: RunConfig, max_days: int | None = None) -> dict
         config.economy.get("initial_cash"),
         n_farmers=int(config.economy.get("n_farmers", 2)),
         initial_cash_by_role=config.economy.get("initial_cash_by_role"),
+        daily_production_cap=config.economy.get("daily_production_cap"),
     )
     if "p_res" in config.economy:
         for it in items:

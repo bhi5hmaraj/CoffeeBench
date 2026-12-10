@@ -125,6 +125,9 @@ class RunConfig:
             in ROAST_RECIPES. Specialty-recipe overrides aren't wired
             into TOML yet; edit `ROAST_RECIPES` directly for those.
           - roast_daily_cap_green_kg
+          - daily_production_cap     -> table {item_id = kg}: per-farmer daily
+            production cap of the produced items it names (applied by
+            main._seed_world), e.g. {green_specialty_kg = 0} = commodity only
           - delivery_delay_prob, delivery_loss_prob
           - p_res (sets coffee items' retail_reservation_price — applied at item-build time)
           - initial_cash (every agent's starting cash; default main.INITIAL_CASH)
@@ -188,7 +191,8 @@ class RunConfig:
                 # `p_res` / `initial_cash` / `initial_cash_by_role` / `n_farmers`
                 # are handled by main._seed_world
                 # (read from `economy` directly); other unknowns are warnings.
-                if key not in ("p_res", "initial_cash", "initial_cash_by_role", "n_farmers"):
+                if key not in ("p_res", "initial_cash", "initial_cash_by_role", "n_farmers",
+                               "daily_production_cap"):
                     print(f"[config] WARN: unknown economy key '{key}' (ignored)")
                 continue
             attr, caster = mapping[key]
