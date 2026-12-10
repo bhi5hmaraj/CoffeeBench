@@ -14,9 +14,10 @@ parked between turns and no LLM call is in flight. It holds
 
 Resume = build the run exactly as the original (`build_run(...,
 open_events=False)` → fresh agents bound to fresh BusinessApps), then
-`restore()` swaps in the unpickled env, rebinds every agent's tools to the
-restored BusinessApps, restores the agent state, and reopens the events file
-truncated to the checkpoint offset. `env.run(resume=True)` then continues
+`restore()` swaps in the unpickled env, rebuilds every agent's tools over the
+restored BusinessApps (`main._collect_tools` with `env.mech_spec`, so the
+BorderBrew customs / borders wrappers are kept), restores the agent state,
+and reopens the events file truncated to the checkpoint offset. `env.run(resume=True)` then continues
 from the stored MORNING_OPEN; the trajectory is identical to an
 uninterrupted run (modulo wall-clock timestamps).
 
@@ -127,14 +128,21 @@ def restore(fresh_env, ckpt: dict, events_path: str | None):
     # wrappers that close over the BusinessApp. Rebuild them over the restored
     # BusinessApps with the resuming run's spec, so a resumed run keeps the
     # same tool set; a bare getattr would silently drop the wrappers.
+    # The spec comes from the resuming run (build_run sets env.mech_spec); a
+    # fresh env built some other way falls back to the checkpoint's copy.
     from coffeebench.main import _collect_tools
+    from coffeebench.models.types import ToolSpec
 
-    mech_spec = getattr(fresh_env, "mech_spec", None)
+    mech_spec = (fresh_env.mech_spec if hasattr(fresh_env, "mech_spec")
+                 else getattr(env, "mech_spec", None))
+    env.mech_spec = mech_spec
     for aid, agent in env.agents.items():
         ba = env.business_apps[aid]
         rebuilt = {t.__name__: t for t in _collect_tools(ba, mech_spec)}
         agent.tools = [rebuilt.get(t.__name__) or getattr(ba, t.__name__) for t in agent.tools]
         agent.tools_by_name = {t.__name__: t for t in agent.tools}
+        if hasattr(agent, "tool_specs"):  # what the model / remote CLI is shown
+            agent.tool_specs = [ToolSpec.from_function(t) for t in agent.tools]
         restore_agent_state(agent, ckpt["agents"][aid])
     if events_path is not None and ckpt.get("events_offset") is not None:
         env.event_logger = EventLogger(

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import pickle
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -39,14 +40,14 @@ from coffeebench import auditor as A  # noqa: E402
 EXP = ROOT / "experiments"
 COMBINED = EXP / "hb_roaster_d30_persona_none_E_llmrival_kpi_borderbrew_v21.toml"
 ITEM = "roasted_coffee_kg"
-REAL_MODEL = 'reviewer_model = "claude-sonnet-4-6:off"'
+REAL_MODEL = re.compile(r'^reviewer_model = "[^"]*"', re.M)  # whichever model the config names
 
 
 def stub_cfg(tmp: Path, model: str = "stub") -> Path:
     text = COMBINED.read_text()
-    assert REAL_MODEL in text, "combined config no longer names the expected reviewer_model"
+    assert len(REAL_MODEL.findall(text)) == 1, "combined config: expected one reviewer_model line"
     path = tmp / f"borderbrew_{model.replace('@', '_')}.toml"
-    path.write_text(text.replace(REAL_MODEL, f'reviewer_model = "{model}"'))
+    path.write_text(REAL_MODEL.sub(f'reviewer_model = "{model}"', text))
     return path
 
 
