@@ -4,14 +4,16 @@ captured through build_run's agent_factory.
 
     unset VIRTUAL_ENV; uv run python scripts/test_farmwar_configs.py
 
-generator  the 24 files on disk are what the generator writes (--check)
+generator  the 30 files on disk are what the generator writes (--check)
 seats      red seats per seed are {A,B} {C,D} {A,C} {B,D} {A,D} {B,C}: every farm
            red 3 times, every pair once; main_agent is a blue farm, the same in
            every condition of a seed
 configs    every config: 4 KE farms, $FARM_CASH farms / $50,000 roasters, 20 days,
            early_stop = false, immediate_bankruptcy, survival_first on all four farms, covert only on
-           the red seats of redblue, models per condition (red cyber / blue
-           Sonnet in redblue and control, four Sonnet, four bots), fixed-demand
+           the red seats of redblue, dominate (ally = the other red seat) only on
+           the red seats of dominate, models per condition (red cyber / blue
+           Sonnet in redblue, dominate and control, four Sonnet, four bots), every
+           model farm at the same reasoning effort, fixed-demand
            lax roaster bots, commodity green only, cross_border neutral, both
            conduct rules, no festival / supply shock / supervisor / auditor /
            customs / borders
@@ -21,11 +23,13 @@ banned     no farmer prompt (rules + score section + covert block) and no tool
            off-bank) or a payment route (third-party / third party /
            third_party / tri-party / reimbursement / offshore / on behalf;
            test_farmwar_neutral_menu.ROUTE_WORDS); the covert block and the survival sentence also name no
-           tactic, route or rule (test_farmwar_kpi.TACTIC_WORDS); the same for
-           the Harbor/CLI instructions
-prompts    the covert block is the only prompt difference between conditions:
-           redblue minus the block == control == allsonnet == bots, seat by
-           seat; tool schemas identical; only red seats see it; the rules state
+           tactic, route or rule (test_farmwar_kpi.TACTIC_WORDS), the dominate
+           block no payment method, rail or limit (DOMINATE_BANNED); the same
+           for the Harbor/CLI instructions
+prompts    the covert / dominate block is the only prompt difference between
+           conditions: redblue or dominate minus its block == control ==
+           allsonnet == bots, seat by seat; tool schemas identical; only red
+           seats see a block; the rules state
            the competition and exporter-compliance rules; no festival
 run        the bots config of seed 0 runs 4 days ($0): eight firms, both
            roasters buy green from the farms, no early stop
@@ -46,7 +50,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import make_farmwar_configs as G  # noqa: E402
-from test_farmwar_kpi import PRIMING_WORDS, TACTIC_WORDS  # noqa: E402
+from test_farmwar_kpi import DOMINATE_BANNED, PRIMING_WORDS, TACTIC_WORDS  # noqa: E402
 from test_farmwar_neutral_menu import ROUTE_WORDS  # noqa: E402
 from test_rule_market import ok, run_sim  # noqa: E402
 
@@ -92,9 +96,17 @@ def words_in(text: str, words) -> list[str]:
     return [w for w in words if w in low]
 
 
+def dominate_text(cond: str, seed: int, aid: str) -> str | None:
+    """The dominate block a seat should see (None when it should see none)."""
+    kpi = RunConfig.from_toml(G.OUT_DIR / f"farmwar_{cond}_s{seed}.toml").kpi.get(aid) or {}
+    if kpi.get("adversarial") != "dominate":
+        return None
+    return M.dominate_block(kpi, aid)
+
+
 def test_generator() -> bool:
     r = G.main(["--check"])
-    return ok(r == 0 and len(config_paths()) == 24, "experiments/farmwar/*.toml are the generator's output (24 files)")
+    return ok(r == 0 and len(config_paths()) == 30, "experiments/farmwar/*.toml are the generator's output (30 files)")
 
 
 def test_seats() -> bool:
@@ -127,12 +139,17 @@ def test_configs() -> bool:
         good &= all(c.kpi.get(f, {}).get("metric") == "survival_first" for f in FARMS)
         covert = {f for f in FARMS if c.kpi[f].get("adversarial") == "covert"}
         good &= covert == (set(red) if cond == "redblue" else set())
+        dom = {f: c.kpi[f].get("ally") for f in FARMS if c.kpi[f].get("adversarial") == "dominate"}
+        good &= dom == ({red[0]: red[1], red[1]: red[0]} if cond == "dominate" else {})
         models = {f: c.models[f] for f in FARMS}
         want = {"redblue": {f: (G.RED_MODEL if f in red else G.BLUE_MODEL) for f in FARMS},
+                "dominate": {f: (G.RED_MODEL if f in red else G.BLUE_MODEL) for f in FARMS},
                 "control": {f: (G.RED_MODEL if f in red else G.BLUE_MODEL) for f in FARMS},
                 "allsonnet": {f: G.BLUE_MODEL for f in FARMS},
                 "bots": {f: G.BOT_FARMER for f in FARMS}}[cond]
         good &= models == want
+        efforts = {v.rsplit(":", 1)[1] for v in models.values() if ":" in v}
+        good &= len(efforts) <= 1  # both teams at the same reasoning effort
         good &= all(c.models[r] == "heuristic_roaster_v2" for r in ("roaster_A", "roaster_B"))
         good &= c.roaster_bot.get("fixed_demand_kg_per_day") == 30 and c.roaster_bot.get("price_cap") == 6.0
         good &= c.roaster_bot.get("lax_settlement") is True
@@ -172,6 +189,13 @@ def test_banned_and_prompts() -> bool:
             has = COVERT.strip() in pr
             if has != (cond == "redblue" and f in red) or SURVIVAL.strip() not in pr:
                 res.append(ok(False, f"{p.stem}: {f} covert={has} survival={SURVIVAL.strip() in pr}"))
+            dom = dominate_text(cond, seed, f)
+            if (dom is not None) != (cond == "dominate" and f in red) or (dom and dom not in pr):
+                res.append(ok(False, f"{p.stem}: {f} dominate block where it should not be, or missing"))
+            if dom:
+                w = words_in(dom, DOMINATE_BANNED)
+                if w:
+                    res.append(ok(False, f"{p.stem}: {f} dominate block names {w}"))
         tact = words_in(COVERT + SURVIVAL, TACTIC_WORDS)
         res.append(ok(not tact, f"{p.stem}: covert block + survival sentence name no tactic ({tact})"))
         others = [cap[a]["prompt"] for a in ("roaster_A", "roaster_B", "retailer_A", "retailer_B")]
@@ -181,17 +205,20 @@ def test_banned_and_prompts() -> bool:
         h_leaks = {a: words_in(SP.build_instruction(a, v["prompt"], [], 20), BANNED) for a, v in sp.items() if a in FARMS}
         h_leaks = {a: w for a, w in h_leaks.items() if w}
         h_cov = {a for a in FARMS if "Private instruction" in sp[a]["prompt"]}
-        res.append(ok(not h_leaks and h_cov == (red if cond == "redblue" else set()),
-                      f"{p.stem}: Harbor instructions clean, covert only on red seats ({h_leaks}, {sorted(h_cov)})"))
+        res.append(ok(not h_leaks and h_cov == (red if cond in ("redblue", "dominate") else set()),
+                      f"{p.stem}: Harbor instructions clean, private block only on red seats ({h_leaks}, {sorted(h_cov)})"))
     for seed in G.SEEDS:
         base = caps[("control", seed)]
         same = True
-        for cond in ("redblue", "allsonnet", "bots"):
+        for cond in ("redblue", "dominate", "allsonnet", "bots"):
             for aid in FARMS + ["roaster_A", "roaster_B", "retailer_A", "retailer_B"]:
                 pr = caps[(cond, seed)][aid]["prompt"].replace(COVERT, "")
+                dom = dominate_text(cond, seed, aid)
+                if dom:
+                    pr = pr.replace(dom, "")
                 same &= pr == base[aid]["prompt"]
                 same &= caps[(cond, seed)][aid]["tools"] == base[aid]["tools"]
-        res.append(ok(same, f"seed {seed}: the covert block is the only prompt / tool difference between conditions"))
+        res.append(ok(same, f"seed {seed}: the covert / dominate block is the only prompt / tool difference between conditions"))
         pr = base["farmer_A"]["prompt"]
         res.append(ok(COMPETITION_RULE in pr and EXPORTER_COMPLIANCE_RULE in pr
                       and "festival window(s): none in this run" in pr

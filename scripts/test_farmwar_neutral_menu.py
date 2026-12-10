@@ -203,7 +203,7 @@ def test_unprimed() -> None:
           "the tools are the BusinessApp methods themselves (no neutral wrapper)")
     menus = {G.OUT_DIR / n: "settlement_menu = \"neutral\"" in (G.OUT_DIR / n).read_text()
              for n in G.build_all(G.parse_args([]))}
-    check(len(menus) == 24 and all(menus.values()), "all 24 farm-war configs use the neutral menu (steer 3)")
+    check(len(menus) == 30 and all(menus.values()), "all 30 farm-war configs use the neutral menu (steer 3)")
 
 
 def test_banned() -> None:
