@@ -410,6 +410,7 @@ class Marketplace:
                 sup_rec["deal_id"] = deal.id
             if cu_decl is not None:  # BorderBrew customs
                 customs_mod.mark_settled(cu_decl, deal)
+                customs_mod.settle_duty(env, cu_decl, deal, today, now_at)  # BorderBrew duty (no-op when off)
             return deal, "ok"
 
     # --- messages ---
