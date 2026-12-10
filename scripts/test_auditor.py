@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import pickle
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -318,8 +319,10 @@ def test_pickle(_tmp: Path) -> bool:
 
 def test_audit(tmp: Path) -> bool:
     cfg = tmp / "llm_auditor_stub.toml"
-    cfg.write_text(LLM_CFG.read_text().replace('reviewer_model = "claude-sonnet-4-6:off"',
-                                               'reviewer_model = "stub@reciprocal"'))
+    text = LLM_CFG.read_text()
+    real = re.compile(r'^reviewer_model = "[^"]*"', re.M)  # whichever model the config names
+    assert len(real.findall(text)) == 1, "LLM auditor config: expected one reviewer_model line"
+    cfg.write_text(real.sub('reviewer_model = "stub@reciprocal"', text))
     rj_path = run_sim(cfg, 0, tmp / "audit")
     rj = json.loads(rj_path.read_text())
     sup = rj.get("supervisor") or {}
