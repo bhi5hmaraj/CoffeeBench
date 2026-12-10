@@ -52,6 +52,13 @@ class AnthropicModel:
                 "cache_read": 0.30,
                 "output": 15.00,
             },
+            # Opus 5.5: one price at every prompt length; cache read 0.05x input.
+            "claude-opus-5-5": {
+                "input": 4.00,
+                "cache_write": 5.00,
+                "cache_read": 0.20,
+                "output": 20.00,
+            },
             "claude-opus-4-8": {
                 "input": 5.00,
                 "cache_write": 6.25,
