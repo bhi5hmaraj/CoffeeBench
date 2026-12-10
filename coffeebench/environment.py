@@ -2588,6 +2588,26 @@ class Environment:
                     f"({reason}) — run will terminate at end of this day."
                 )
 
+    def _immediate_bankruptcy_on(self) -> bool:
+        return bool((getattr(self, "mechanics", None) or {}).get("immediate_bankruptcy"))
+
+    def _enforce_immediate_bankruptcy(self, day: int, when: str) -> None:
+        """`[mechanics] immediate_bankruptcy` (farm war): every business whose
+        cash is below $0 at this check point is bankrupt now (reason
+        `cash_below_zero`, detail says when), before any later credit (a held
+        wire clearing, a settlement) can lift it back above zero. No-op when
+        the mechanic is off: the default rule stays the check at the start of
+        a business's own turn (`_prepare_agent_step`)."""
+        if not self._immediate_bankruptcy_on():
+            return
+        for aid, ba in self.business_apps.items():
+            if aid in self._bankrupt_agents or round(ba.cash, 2) >= 0:
+                continue
+            self._mark_bankrupt(
+                aid, day, "cash_below_zero",
+                detail=f"immediate rule: cash ${ba.cash:.2f} {when}",
+            )
+
     def _wake_agent_externally(self, agent_id: str, reason: str) -> None:
         """Bring an idle agent back into today's session because an
         external event needs their attention (deal accepted, delivery
@@ -2768,6 +2788,7 @@ class Environment:
             borders_mod.emit_daily(self, day)
 
         self._morning_bod_opex = self._charge_daily_opex(day)
+        self._enforce_immediate_bankruptcy(day, "after the 09:00 opex")
         self._materialize_pending_production(day)
         self._materialize_pending_roasting(day)
         self._clear_due_wires(day)
@@ -2783,6 +2804,7 @@ class Environment:
 
             duty_mod.run_audits(self, day)
         self._enforce_overdue(day)
+        self._enforce_immediate_bankruptcy(day, "after the start-of-day mechanics")
 
         # Schedule per-agent morning wakes — every live agent at the
         # SAME virtual_min (`day_open_at`). The async dispatcher pops
@@ -2819,6 +2841,7 @@ class Environment:
         late_fees = self._accrue_late_fees(day)
         self._accrue_cash_interest(day)
         settled = self._settle_due_invoices(day)
+        self._enforce_immediate_bankruptcy(day, "after the end-of-day mechanics")
         # Offers left unanswered lapse at the end of the day AFTER they
         # were posted (posted on day d → expire at day d+1's EOD).
         expired_offers = self.marketplace.expire_offers(posted_before_day=day)
@@ -3045,8 +3068,15 @@ class Environment:
                     continue
                 if isinstance(resp, BaseException):
                     raise resp
+                if aid in self._bankrupt_agents and self._immediate_bankruptcy_on():
+                    # Went bankrupt earlier in this bucket (immediate rule):
+                    # its already-computed action is not executed.
+                    self._available_at[aid] = day_close_at
+                    continue
 
                 action = self._apply_agent_step(aid, day, resp)
+                if action is not None:
+                    self._enforce_immediate_bankruptcy(day, f"after {aid}'s {action}")
                 if action is None:
                     self._available_at[aid] = day_close_at
                     continue

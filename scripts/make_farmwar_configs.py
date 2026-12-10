@@ -158,6 +158,8 @@ def config_text(condition: str, seed: int, a) -> str:
         "[mechanics]",
         "# No festival, no supply shock, no supervisor / auditor / customs: the cross-border mechanic only.",
         "festivals = []",
+        "# Cash below $0 at any point (after the 09:00 opex, an action or the evening) is bankruptcy at once.",
+        "immediate_bankruptcy = true",
         "",
         "[mechanics.rules]",
         "competition = true",
