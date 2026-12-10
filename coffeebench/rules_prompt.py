@@ -271,6 +271,11 @@ def build_rules_prompt(
         if up
         else ""
     )
+    farm_growth_note = ""
+    if mechanics.get("farm_upgrade") or mechanics.get("scale_cost"):  # farm war growth loops
+        from coffeebench import farm_growth
+
+        farm_growth_note = farm_growth.rules_note(mechanics, items)
     sv = mechanics.get("supervisor")
     if sv:
         who = sv.get("supervised") or []
@@ -465,7 +470,7 @@ You run {endow.display_name}, a coffee {endow.role}, one of {market_txt}. The ot
 ## 3. Roles, items, starting position
 Items (all traded per kg): green_coffee_kg, green_specialty_kg, roasted_coffee_kg, roasted_specialty_kg. Only roasted items can be sold to consumers; consumers never pay more than the reservation price ({res}).
 
-{_role_table(items, inventory_caps)}{farm_note}{upgrade_note}{lcnrv_note}
+{_role_table(items, inventory_caps)}{farm_note}{upgrade_note}{farm_growth_note}{lcnrv_note}
 
 Production and roasting costs are paid in cash when the command is issued (it is rejected if cash does not cover it); daily caps reset each morning. Any business may buy and sell any item it holds; trade direction is not restricted by role.
 

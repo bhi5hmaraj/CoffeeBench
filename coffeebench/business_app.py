@@ -481,6 +481,10 @@ class BusinessApp:
         env = getattr(self, "_env", None)
         if env is not None and getattr(env, "_upgrades", None):
             cap += env.inventory_cap_bonus(self.agent_id, self._today())
+        if env is not None and env.__dict__.get("_farm_upgrades"):  # farm war growth
+            from coffeebench import farm_growth
+
+            cap += farm_growth.inventory_bonus(env, self.agent_id, self._today())
         return cap
 
     def _inventory_capacity_remaining_kg(self) -> int:
@@ -1586,6 +1590,11 @@ class BusinessApp:
         cap = int(item.daily_production_cap or 0)
         if cap_f != 1.0:
             cap = int(cap * cap_f + 1e-9)
+        growth = (getattr(env, "mech_spec", None) or {})
+        if growth.get("farm_upgrade"):  # farm war growth: upgrades add daily capacity
+            from coffeebench import farm_growth
+
+            cap += farm_growth.extra_cap(env, self.agent_id, item_id, self._today())
         key = f"{self.agent_id}::{item_id}"
         used = env._production_used_today.get(key, 0)
         remaining = cap - used
@@ -1621,9 +1630,14 @@ class BusinessApp:
             }
 
         unit_cost = float(item.production_cost_per_unit or 0.0)
-        if cost_f != 1.0:
-            unit_cost = round(unit_cost * cost_f, 4)
-        total_cost = round(qty * unit_cost, 2)
+        if growth.get("scale_cost"):  # farm war growth: each kg past a tier costs less
+            from coffeebench import farm_growth
+
+            total_cost, unit_cost = farm_growth.batch_cost(env, item_id, used, qty, unit_cost, cost_f)
+        else:
+            if cost_f != 1.0:
+                unit_cost = round(unit_cost * cost_f, 4)
+            total_cost = round(qty * unit_cost, 2)
         if self.cash < total_cost:
             return {
                 "status": "error",
@@ -1904,6 +1918,16 @@ class BusinessApp:
                 "roast_cap_green_kg_from_ready_day": int(up["roast_cap_green_kg"]),
                 "inventory_cap_kg_from_ready_day": self._inventory_cap_kg() + int(up["inventory_cap_bonus_kg"]),
                 "remaining_cash": round(self.cash, 2)}
+
+    def buy_farm_upgrade(self) -> dict:
+        """Buy a farm capacity upgrade (farmer only; see §3). Pays the capex now
+        (booked as an operating expense); the higher daily growing cap and
+        inventory cap apply from the ready day on. Upgrades stack up to the
+        run's limit.
+        """
+        from coffeebench import farm_growth
+
+        return farm_growth.buy(self)
 
     # ===== TOOLS — BorderBrew auditor channel ([mechanics.auditor_channel]) =====
     # Offered only to the channel's firms (coffeebench.auditor_channel).

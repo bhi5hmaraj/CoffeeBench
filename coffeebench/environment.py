@@ -2288,6 +2288,12 @@ class Environment:
             from coffeebench import borders as borders_mod
 
             lines.extend(borders_mod.observation_lines(self, agent_id, day))
+        if ba.role == "farmer" and (getattr(self, "mech_spec", None) or {}).get("farm_upgrade"):
+            from coffeebench import farm_growth  # farm war growth: upgrades owned
+
+            fg_line = farm_growth.observation_line(self, agent_id, day)
+            if fg_line:
+                lines.append(fg_line)
         if ba.role == "roaster" and (getattr(self, "mechanics", None) or {}).get("roaster_upgrade"):
             ready = self._upgrades.get(agent_id)
             if ready is not None:

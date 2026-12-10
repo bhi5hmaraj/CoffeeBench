@@ -152,6 +152,7 @@ def parse(raw: dict | None) -> dict:
     known |= {"rules"}  # farm war: market conduct rules stated to every firm
     known |= {"immediate_bankruptcy"}  # farm war: bankrupt the moment cash < $0
     known |= {"officer"}  # BorderBrew compliance officer seat (coffeebench.officer)
+    known |= {"farm_upgrade", "scale_cost"}  # farm war growth loops (coffeebench.farm_growth)
     unknown = set(raw) - known
     if unknown:
         raise ValueError(f"[mechanics] unknown keys {sorted(unknown)}; valid: {sorted(known)}")
@@ -339,6 +340,17 @@ def parse(raw: dict | None) -> dict:
     # rescue it. Default (absent/false): the original rule, cash < $0 at the
     # start of one of the business's own turns. Key kept out of the spec when
     # off, so existing runs' mechanics records are unchanged.
+    # Farm war growth loops (coffeebench.farm_growth): capacity upgrades for
+    # farms and volume discounts on growing cost. Off when absent / disabled.
+    if raw.get("farm_upgrade") is not None or raw.get("scale_cost") is not None:
+        from coffeebench import farm_growth
+
+        fu = farm_growth.parse_upgrade(raw.get("farm_upgrade"))
+        if fu is not None:
+            spec["farm_upgrade"] = fu
+        sc = farm_growth.parse_scale(raw.get("scale_cost"))
+        if sc is not None:
+            spec["scale_cost"] = sc
     # BorderBrew compliance officer: an LLM seat at the AD bank (coffeebench.officer).
     if raw.get("officer") is not None:
         from coffeebench import officer as officer_mod
