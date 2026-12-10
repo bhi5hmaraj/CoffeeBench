@@ -6,11 +6,11 @@ and the consumer share factor are checked, and the game is finished. Checks:
 the tool and the prompt paragraph (and their absence when off), the cash and
 the ledger of an investment, the cap and the refusals, the delayed score, the
 weighted averages (production, delivery, roasting), the share factor and its
-clip, the views and the morning lines, the events, and that the run completes.
-The scripted roasters' `[roaster_bot] rank_by_quality` (off by default): on a
-copy of the stopped game, two farms list at the same price and the roaster
-bot bids on the higher-quality farm first (and on it at a higher price too),
-and that farm makes the sale.
+clip, the views and the morning lines, a pickle round trip of the state, the
+events, and that the run completes. The scripted roasters' `[roaster_bot]
+rank_by_quality` (off by default): on a copy of the stopped game, two farms
+list at the same price and the roaster bot bids on the higher-quality farm
+first (and on it at a higher price too), and that farm makes the sale.
 
     unset VIRTUAL_ENV; uv run python scripts/test_quality.py
 """
@@ -22,6 +22,7 @@ import contextlib
 import copy
 import io
 import json
+import pickle
 import sys
 import tempfile
 from pathlib import Path
@@ -311,6 +312,11 @@ def main() -> int:
         check(close(a, 70), f"farmer_A's average moved before the effective day: {a}")
         check("farmer_A" not in env._bankrupt_agents, "farmer_A went bankrupt; the test needs it alive")
         check(all("input_quality" in r for r in env._pending_roasting), "a queued roast lacks input_quality")
+        # a checkpoint carries the quality state (plain data)
+        env2 = pickle.loads(pickle.dumps(env))
+        check(env2._quality_state == env._quality_state and env2.mechanics["quality"] == env.mechanics["quality"],
+              "quality state lost in a pickle round trip")
+        check(close(quality_mod.farm_score(env2, "farmer_A", eff), 75), "score lost in a pickle round trip")
         # --- day 6: farmer_A's average mixed in the batch at 75
         env.checkpoint_hook = lambda e, day: day == eff + 1
         env._resume_day = eff
