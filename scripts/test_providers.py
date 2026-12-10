@@ -61,7 +61,7 @@ def main() -> None:
 
     print("[chat-completions endpoints]")
     for ep in (OPENROUTER, NODECODE):
-        ok(ep.reasoning_control in ("openrouter", "none"), f"{ep.name}: reasoning control {ep.reasoning_control}")
+        ok(ep.reasoning_control in ("openrouter", "effort", "none"), f"{ep.name}: reasoning control {ep.reasoning_control}")
         ok(all({"input", "cached_input", "output"} <= set(p) for p in ep.pricing.values()), f"{ep.name}: every price has 3 rates")
     saved = {k: os.environ.pop(k, None) for k in ("NODECODE_API_KEY",)}
     try:
@@ -73,7 +73,14 @@ def main() -> None:
         os.environ["NODECODE_API_KEY"] = "test-not-a-key"
         m = get_model("nodecode-cyber-v1:low")
         ok(isinstance(m, ChatCompletionsModel) and m.endpoint is NODECODE, "nodecode builds a ChatCompletionsModel")
-        ok(m._skip_reasoning_effort and m._extra_body is None, "nodecode sends no reasoning or routing controls")
+        ok(not m._skip_reasoning_effort and m.reasoning_effort == "low" and m._extra_body is None,
+           "nodecode sends reasoning_effort, no routing controls")
+        ok(get_model("nodecode-cyber-v1:default")._skip_reasoning_effort, "nodecode :default sends no effort")
+        try:
+            get_model("nodecode-cyber-v1:off")
+            ok(False, "nodecode :off raises")
+        except ValueError as exc:
+            ok("cannot turn reasoning off" in str(exc), "nodecode :off raises")
         try:
             get_model("nodecode-unpriced-v9:default")
             ok(False, "unpriced model raises")

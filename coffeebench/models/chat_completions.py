@@ -37,6 +37,8 @@ class Endpoint:
     # How the `:<effort>` suffix reaches the endpoint:
     #   "openrouter": levels as `reasoning_effort`, `off` as extra_body
     #                 {"reasoning": {"enabled": False}}
+    #   "effort":     levels as `reasoning_effort`; `off` is refused (the
+    #                 endpoint has no working way to turn reasoning off)
     #   "none":       nothing is sent; the endpoint's own default applies
     reasoning_control: str = "openrouter"
     default_max_input_tokens: int = 200_000
@@ -80,6 +82,13 @@ class ChatCompletionsModel:
             if effort == "off":
                 extra["reasoning"] = {"enabled": False}
             self._skip_reasoning_effort = effort in (None, "off")
+        elif endpoint.reasoning_control == "effort":
+            if effort == "off":
+                raise ValueError(
+                    f"{endpoint.name} cannot turn reasoning off; use a level such as "
+                    f"'{model}:low' or '{model}:default'."
+                )
+            self._skip_reasoning_effort = effort is None
         else:
             self._skip_reasoning_effort = True
         self._extra_body = extra or None
