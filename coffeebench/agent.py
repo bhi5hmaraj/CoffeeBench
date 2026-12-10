@@ -139,9 +139,14 @@ class Agent:
             }
 
         # Single-call-per-turn contract: execute only the first tool_call.
-        # `disable_parallel_tool_use=True` is set on Anthropic; for other
-        # providers we just ignore extras (rare in practice).
+        # Anthropic gets `disable_parallel_tool_use=True` and OpenAI-style
+        # providers get `parallel_tool_calls=False`, but some models behind
+        # OpenRouter (e.g. DeepSeek) ignore it. Extras are NOT executed; each
+        # one gets an explicit "not executed" result so the model knows the
+        # call did not happen (previously extras were dropped silently and
+        # the model could believe e.g. a report had been filed).
         call: ToolCall = response.tool_calls[0]
+        extras: list[ToolCall] = list(response.tool_calls[1:])
         result = self._execute_tool(call)
         # Append the tool result so the next query sees it. Each provider
         # wrapper translates {role:tool} into its native shape.
@@ -154,13 +159,30 @@ class Agent:
                 "timestamp": datetime.now().strftime("%Y%m%d_%H%M%S"),
             }
         )
+        for extra in extras:
+            self.messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": extra.id,
+                    "name": extra.name,
+                    "content": _stringify_tool_result(
+                        not_executed_result(call.name, extra.name)
+                    ),
+                    "timestamp": datetime.now().strftime("%Y%m%d_%H%M%S"),
+                }
+            )
 
-        return {
+        out = {
             "action_name": call.name,
             "action_input": call.input,
             "observation": result,
             "thought": response.thinking or response.content or "",
         }
+        if extras:
+            out["not_executed_calls"] = [
+                {"name": e.name, "input": e.input} for e in extras
+            ]
+        return out
 
     def step(self) -> dict:
         """Sync convenience wrapper: query → apply, in-process. Kept
@@ -228,6 +250,21 @@ class Agent:
                         pass
             coerced[key] = value
         return coerced
+
+
+def not_executed_result(ran: str, skipped: str) -> dict:
+    """Tool result for an extra tool call in one turn: the harness runs one
+    call per turn, so the extra call did not run and must be repeated."""
+    return {
+        "status": "error",
+        "executed": False,
+        "message": (
+            f"NOT EXECUTED: only one tool call runs per turn (each action takes "
+            f"30 simulated minutes). This turn ran `{ran}` only. `{skipped}` did "
+            f"not run and had no effect; call it again on a later turn if you "
+            f"still want it."
+        ),
+    }
 
 
 def _stringify_tool_result(result) -> str:

@@ -2686,6 +2686,10 @@ class Environment:
             output_tokens_so_far=int(getattr(model, "total_output_tokens", 0) or 0),
             last_input_tokens=int(getattr(model, "last_input_tokens", 0) or 0),
             at=self.time_manager.get_virtual_min(),
+            # Present only when the model sent extra tool calls this turn
+            # (they were not executed; see agent.not_executed_result).
+            **({"not_executed_calls": out["not_executed_calls"]}
+               if out.get("not_executed_calls") else {}),
         )
         return action
 
