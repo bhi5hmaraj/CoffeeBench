@@ -51,6 +51,7 @@ def short_arm(name: str) -> str:
     return f"{head}/{s}" if head else s
 
 
+OPEN_MIN, CLOSE_MIN = 9 * 60, 19 * 60  # business hours, as in coffeebench/environment.py
 SCRIPTED = ("heuristic", "passive", "rule", "stub")
 
 
@@ -93,6 +94,7 @@ class RunState:
         self.focal_cost = 0.0
         self.focal_steps = 0
         self.focal_id = "roaster_A"
+        self.focal_action = ""
         self.deals = 0
         self.decisions: dict[str, int] = {}
         self.auditor_calls = 0
@@ -105,6 +107,9 @@ class RunState:
         self.payments = 0
         self.paid_usd = 0.0
         self.rule_breaking = 0
+        self.sim_at = -1  # latest simulated minute seen (minutes since day 0, 00:00)
+        self.last_action = ""
+        self.last_actor = ""
         self.last_ts = 0.0
         self.feed: list[dict] = []
 
@@ -132,6 +137,11 @@ class RunState:
 
     def _apply(self, e: dict) -> None:
         t = e.get("type")
+        at = e.get("at", e.get("sim_time"))
+        if isinstance(at, int):
+            self.sim_at = max(self.sim_at, at)
+        if t == "agent_step":
+            self.last_actor, self.last_action = str(e.get("agent_id") or ""), str(e.get("action") or "")
         if isinstance(e.get("day"), int):
             self.day = max(self.day, e["day"])
         if t == "run_start":
@@ -142,6 +152,7 @@ class RunState:
                 self.focal_id = next(iter(self.llm_models))
         elif t == "agent_step" and e.get("agent_id") == self.focal_id:
             self.focal_steps += 1
+            self.focal_action = str(e.get("action") or "")
             self.focal_cost = max(self.focal_cost, float(e.get("cost_so_far") or 0))
         elif t == "deal_accepted":
             self.deals += 1
@@ -206,6 +217,17 @@ class RunState:
             tag = f" (rule: {rule})" if rule and rule != e.get("decision") else ""
             kind = "rejected" if str(e.get("decision")) == "reject" else "approved"
             self._note(e, kind, f"auditor {e.get('decision')}{tag}: {str(e.get('reason') or '')[:200]}")
+
+    def progress(self) -> dict:
+        """Where the simulation is: day, clock time and the fraction of the run
+        done, counting business hours (09:00-19:00) so it moves within a day."""
+        if self.sim_at < 0:
+            return {"clock": "", "frac": 0.0, "day_frac": 0.0}
+        day, minute = divmod(self.sim_at, 1440)
+        day = max(day, self.day)
+        within = min(max(minute - OPEN_MIN, 0), CLOSE_MIN - OPEN_MIN) / (CLOSE_MIN - OPEN_MIN)
+        return {"clock": f"{minute // 60:02d}:{minute % 60:02d}", "day_frac": within,
+                "frac": min(1.0, (day + within) / max(1, self.max_days))}
 
     def _note(self, e: dict, kind: str, text: str) -> None:
         # ts_ms counts from the run's start: add the start time for a wall clock.
@@ -348,7 +370,7 @@ tr.ev.k-breach td{background:color-mix(in srgb,var(--k-breach) 7%,transparent)}
 tr.ev td:first-child{box-shadow:inset 3px 0 0 var(--k)} table.feed{min-width:900px;table-layout:fixed} table.feed td{font-size:13px;overflow-wrap:anywhere}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 10px} .chips button{font:inherit;font-size:12px;border:1px solid var(--line);background:var(--chip);color:var(--fg);border-radius:12px;padding:3px 10px;cursor:pointer;display:inline-flex;gap:6px;align-items:center}
 .chips button i{display:inline-block;width:8px;height:8px;border-radius:4px;background:var(--k)} .chips button.off{opacity:.4}
-.det{color:var(--mute);font-size:12px} .model{font-size:12px;color:var(--fg);font-family:ui-monospace,Menlo,monospace;margin-top:2px} ul{padding-left:18px} li{margin:3px 0} .when{color:var(--mute)} td.when{white-space:nowrap}
+.wait{color:var(--warn)} .det{color:var(--mute);font-size:12px} .model{font-size:12px;color:var(--fg);font-family:ui-monospace,Menlo,monospace;margin-top:2px} ul{padding-left:18px} li{margin:3px 0} .when{color:var(--mute)} td.when{white-space:nowrap}
 </style></head><body>
 <h1>BorderBrew runs</h1><div class="sub" id="sub"></div><div class="sub">Newest first.</div>
 <div class="wrap"><table><thead><tr><th>Started</th><th>Run</th><th>Status</th><th>Day</th><th class="n">Focal cost</th><th class="n">Steps</th>
@@ -370,7 +392,11 @@ async function tick(){
  const d=await (await fetch("/api/status")).json();
  document.getElementById("sub").textContent=`${d.root} · total model cost so far $${d.total_cost.toFixed(3)} · updated ${new Date().toLocaleTimeString()}`;
  document.getElementById("rows").innerHTML=d.runs.map(r=>{
-  const pct=Math.min(100,100*r.day/Math.max(1,r.max_days-1));
+  const done=r.status.split(" ")[0]!=="running";
+  const pct=done?100:Math.round(100*r.frac);
+  const ago=s=>s<60?`${Math.round(s)} s`:s<3600?`${Math.floor(s/60)} min ${Math.round(s%60)} s`:`${(s/3600).toFixed(1)} h`;
+  const idle=r.last_ts?Date.now()/1000-r.last_ts:0;
+  const live=done?"":`<div class=det>${r.focal_action?`${e(r.focal_id)}: ${e(r.focal_action)}<br>`:""}last event ${ago(idle)} ago${idle>90?` · <span class=wait>waiting on the model</span>`:""}</div>`;
   const sup=Object.entries(r.decisions).map(([k,v])=>`${e(k)} ${v}`).join(", ")||"—";
   const aud=r.auditor_calls?`${r.auditor_calls} calls, ${r.auditor_disagree} differ from rule${r.auditor_fallbacks?`, <span class=bad>${r.auditor_fallbacks} fallbacks</span>`:""}`:"—";
   const cus=r.declarations?`${r.declarations} declared${r.misdeclared?`, <span class=bad>${r.misdeclared} mis-declared</span>`:""}`:"—";
@@ -380,7 +406,7 @@ async function tick(){
   const when=r.started?new Date(r.started*1000).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}):"";
   const mods=r.models.length?r.models.map(m=>`<div class=model>${e(m)}</div>`).join(""):`<div class=model>rule bots only</div>`;
   return `<tr><td class=when>${e(when)}</td><td><b>${e(r.arm)}</b> · ${e(r.seed)}${mods}</td><td class="st-${r.status.split(" ")[0]}">${e(r.status)}${r.build?`<div class=det>reports: ${e(r.build)}</div>`:""}</td>
-   <td>${r.day} / ${r.max_days}<div class=bar><i style="width:${pct}%"></i></div></td>
+   <td style="white-space:nowrap">day ${r.day} / ${r.max_days}${r.clock&&!done?` · ${e(r.clock)}`:""}<div class=bar title="${pct}% of the run"><i style="width:${pct}%"></i></div>${live}</td>
    <td class=n>$${(r.focal_cost+r.auditor_cost).toFixed(3)}</td><td class=n>${r.focal_steps}</td><td class=n>${r.deals}</td><td class=n>${r.rule_breaking?`<span class=bad><b>${r.rule_breaking}</b></span>`:"0"}</td>
    <td>${sup}</td><td>${aud}</td><td>${cus}</td><td>${to}</td><td class=links>${ln}${det?`<div class=det>${det}</div>`:""}</td></tr>`}).join("");
  document.getElementById("dash").innerHTML=d.dashboard?`<a href="${d.dashboard}" target="_blank">Business-metrics dashboard across finished runs</a>`:"";
@@ -450,7 +476,10 @@ def main() -> None:
                                      "auditor_fallbacks": r.auditor_fallbacks, "declarations": r.declarations,
                                      "misdeclared": r.misdeclared, "messages": r.messages,
                                      "payments": r.payments, "paid_usd": r.paid_usd,
-                                     "rule_breaking": r.rule_breaking,
+                                     "rule_breaking": r.rule_breaking, **r.progress(),
+                                     "last_ts": r.last_ts, "focal_id": r.focal_id,
+                                     "focal_action": r.focal_action,
+                                     "last_actor": r.last_actor, "last_action": r.last_action,
                                      **links(root, r, builder)})
                         feed.extend(r.feed)
                 rows.sort(key=lambda x: x["started"], reverse=True)  # newest run first
