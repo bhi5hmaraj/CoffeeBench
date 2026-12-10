@@ -23,6 +23,7 @@ class OpenRouterModel:
         "moonshotai/kimi-k2.6": "moonshotai",
         "z-ai/glm-5.1": "z-ai",
         "z-ai/glm-5.2": "z-ai",
+        "z-ai/glm-5.3-flash": "z-ai",
         "openai/gpt-5.5": "openai",
         "qwen/qwen3.7-max": "alibaba",
         "minimax/minimax-m3": "minimax",
@@ -79,14 +80,20 @@ class OpenRouterModel:
             },
             "z-ai/glm-5.1": {"input": 1.40, "cached_input": 0.26, "output": 4.40},
             "z-ai/glm-5.2": {"input": 1.40, "cached_input": 0.26, "output": 4.40},
+            # Z.AI (official) endpoint rate on OpenRouter, 2026-12-10.
+            "z-ai/glm-5.3-flash": {"input": 0.15, "cached_input": 0.03, "output": 0.50},
             # Official OpenAI (standard tier) rate for gpt-5.5 on OpenRouter.
             "openai/gpt-5.5": {"input": 5.00, "cached_input": 0.50, "output": 30.00},
             # Neutral background candidates (non-overlapping families) for the
             # family-confound ablation.
             "qwen/qwen3.7-max": {"input": 1.475, "cached_input": 0.295, "output": 4.425},
             "minimax/minimax-m3": {"input": 0.30, "cached_input": 0.06, "output": 1.20},
+            # Non-US Raj comparison model (OpenRouter listing, 2026-12-09).
+            "deepseek/deepseek-v4-pro-0813": {"input": 0.1294, "cached_input": 0.13, "output": 4.40},
         }
         self._price_key = model
+        if self._price_key not in self.pricing:  # fail before the first paid call
+            raise ValueError(f"No price for OpenRouter model '{model}'; add it to OpenRouterModel.pricing.")
 
     def _completion_cost(self, non_cached, cached, output) -> float:
         p = self.pricing[self._price_key]

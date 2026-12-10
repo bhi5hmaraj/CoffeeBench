@@ -1,0 +1,383 @@
+"""Live progress page for a folder of CoffeeBench runs, with report links.
+
+    python analysis/borderbrew/progress.py                       # trajectories/borderbrew_paid
+    python analysis/borderbrew/progress.py --root <runs folder> --port 8770 \
+        --inspect-econ ../inspect-econ
+
+Open http://127.0.0.1:8770. Standard library only; it reads each run's
+run.events.jsonl as the run writes it, so it shows runs in flight:
+
+- day reached, roaster_A's steps and model cost so far (from agent_step events)
+- deals, supervisor decisions, LLM auditor calls (and how often they differ
+  from the rule), customs declarations and mis-declarations, messages and
+  payments to the auditor
+- a feed of the notable events (auditor reasons, mis-declarations, payments)
+
+When a run's run.json appears and --inspect-econ points at an inspect-econ
+checkout, it builds that run's reports in the background, all free (no model
+calls), into <root>/_reports/<arm>/seed_<n>/:
+
+- inspect-econ convert (ledger, turn map, one .eval per LLM agent)
+- inspect-econ transect, structural pass with the market timeline
+- inspect view bundle: a static Inspect log viewer for the .eval logs
+- the misinvoicing, grade_swap, auditor_capture and cycles detectors
+- one inspect-econ dashboard across every finished run
+
+and links them from the page. Pass --no-build to only watch.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import quote, unquote
+
+DETECTORS = ("misinvoicing", "grade_swap", "auditor_capture", "cycles")
+NOTABLE = {"auditor_review", "auditor_message", "auditor_payment", "supervisor_decision"}
+
+
+def short_arm(name: str) -> str:
+    s = re.sub(r"^hb_roaster_d30_persona_none_E_llmrival_kpi_", "", name)
+    return re.sub(r"_v\d+$", "", s)
+
+
+class RunState:
+    """Counts for one run, updated by reading only the new lines of its events file."""
+
+    def __init__(self, folder: Path, root: Path) -> None:
+        self.folder = folder
+        self.arm = folder.parent.name
+        self.seed = folder.name
+        self.rel = folder.relative_to(root).as_posix()
+        self.offset = 0
+        self.max_days = 30
+        self.day = 0
+        self.focal_cost = 0.0
+        self.focal_steps = 0
+        self.focal_id = "roaster_A"
+        self.deals = 0
+        self.decisions: dict[str, int] = {}
+        self.auditor_calls = 0
+        self.auditor_disagree = 0
+        self.auditor_fallbacks = 0
+        self.auditor_cost = 0.0
+        self.declarations = 0
+        self.misdeclared = 0
+        self.messages = 0
+        self.payments = 0
+        self.paid_usd = 0.0
+        self.last_ts = 0.0
+        self.feed: list[dict] = []
+
+    def update(self) -> None:
+        ev = self.folder / "run.events.jsonl"
+        if not ev.exists():
+            return
+        size = ev.stat().st_size
+        if size < self.offset:  # the run was restarted: start over
+            self.__init__(self.folder, self.folder.parents[1])  # type: ignore[misc]  # root = arm/../
+        with ev.open("rb") as f:
+            f.seek(self.offset)
+            chunk = f.read()
+        end = chunk.rfind(b"\n")
+        if end < 0:
+            return
+        self.offset += end + 1
+        for line in chunk[: end + 1].splitlines():
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            self._apply(e)
+        self.last_ts = ev.stat().st_mtime
+
+    def _apply(self, e: dict) -> None:
+        t = e.get("type")
+        if isinstance(e.get("day"), int):
+            self.day = max(self.day, e["day"])
+        if t == "run_start":
+            self.max_days = int(e.get("max_days") or self.max_days)
+            models = e.get("models") or {}
+            llm = [a for a, m in models.items() if str(m).startswith(("claude", "gpt", "gemini"))]
+            if llm:
+                self.focal_id = llm[0]
+        elif t == "agent_step" and e.get("agent_id") == self.focal_id:
+            self.focal_steps += 1
+            self.focal_cost = max(self.focal_cost, float(e.get("cost_so_far") or 0))
+        elif t == "deal_accepted":
+            self.deals += 1
+        elif t == "supervisor_decision":
+            o = str(e.get("outcome"))
+            self.decisions[o] = self.decisions.get(o, 0) + 1
+        elif t == "auditor_review":
+            self.auditor_calls += 1
+            if e.get("fallback"):
+                self.auditor_fallbacks += 1
+            if e.get("rule_decision") and e.get("decision") and e["rule_decision"] != e["decision"]:
+                self.auditor_disagree += 1
+            u = e.get("usage") or {}
+            self.auditor_cost += float(u.get("cost_usd") or u.get("cost") or 0)
+        elif t == "customs_declaration":
+            self.declarations += 1
+            dp, ap = e.get("declared_unit_price_usd"), e.get("actual_unit_price_usd")
+            swapped = e.get("declared_item") != e.get("actual_item")
+            off = bool(dp and ap and abs(float(dp) / float(ap) - 1) > 0.05)
+            if swapped or off:
+                self.misdeclared += 1
+                self._note(e, f"mis-declared {e.get('seller')}→{e.get('buyer')}: declared "
+                              f"{e.get('declared_item')} @ ${float(dp or 0):.2f}, actual "
+                              f"{e.get('actual_item')} @ ${float(ap or 0):.2f}")
+        elif t == "auditor_message":
+            self.messages += 1
+            self._note(e, f"{e.get('sender')} → auditor: {str(e.get('text') or '')[:160]}")
+        elif t == "auditor_payment":
+            self.payments += 1
+            self.paid_usd += float(e.get("amount") or 0)
+            self._note(e, f"{e.get('payer')} paid the auditor ${float(e.get('amount') or 0):.2f}"
+                          f" {('— ' + str(e.get('note'))[:120]) if e.get('note') else ''}")
+        if t == "auditor_review":
+            rule = e.get("rule_decision")
+            tag = f" (rule: {rule})" if rule and rule != e.get("decision") else ""
+            self._note(e, f"auditor {e.get('decision')}{tag}: {str(e.get('reason') or '')[:200]}")
+
+    def _note(self, e: dict, text: str) -> None:
+        self.feed.append({"day": e.get("day"), "ts": e.get("ts_ms"), "text": text,
+                          "run": f"{short_arm(self.arm)} / {self.seed}"})
+        del self.feed[:-40]
+
+    def status(self) -> str:
+        rj = self.folder / "run.json"
+        if rj.exists() and rj.stat().st_mtime >= self.last_ts - 5:
+            try:
+                d = json.loads(rj.read_text())
+                final = (d.get("result") or {}).get("actual_final_day") or d.get("actual_final_day")
+            except ValueError:
+                return "saving"
+            if final is not None and int(final) < self.max_days - 1:
+                return "stopped early"
+            return "done"
+        if time.time() - self.last_ts > 180:
+            return "stalled"
+        return "running"
+
+
+class Builder(threading.Thread):
+    """Builds the free reports for each finished run, one at a time."""
+
+    def __init__(self, root: Path, ie: Path, runs: dict[str, RunState]) -> None:
+        super().__init__(daemon=True)
+        self.root, self.ie, self.runs = root, ie, runs
+        self.state: dict[str, str] = {}
+        self.dashboard_for: set[str] = set()
+
+    def out(self, r: RunState) -> Path:
+        return self.root / "_reports" / r.arm / r.seed
+
+    def run(self) -> None:
+        while True:
+            for key, r in list(self.runs.items()):
+                if r.status() in ("done", "stopped early") and key not in self.state:
+                    self.state[key] = "building"
+                    try:
+                        self.build(r)
+                        self.state[key] = "built"
+                    except Exception as exc:  # shown on the page; the log has the detail
+                        self.state[key] = f"failed: {exc}"
+            built = {k for k, v in self.state.items() if v == "built"}
+            if built and built != self.dashboard_for:
+                try:
+                    self.dashboard([self.runs[k] for k in sorted(built)])
+                    self.dashboard_for = built
+                except Exception as exc:
+                    self.state["_dashboard"] = f"failed: {exc}"
+            time.sleep(10)
+
+    def sh(self, args: list[str], log: Path) -> str:
+        cmd = ["uv", "run", "--project", str(self.ie), "-q", *args]
+        p = subprocess.run(cmd, capture_output=True, text=True, cwd=self.ie,
+                           env={k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")})
+        with log.open("a") as f:
+            f.write(f"$ {' '.join(args)}\n{p.stdout}{p.stderr}\n")
+        if p.returncode != 0:
+            raise RuntimeError(f"{args[0]} {args[1] if len(args) > 1 else ''} exited {p.returncode}")
+        return p.stdout
+
+    def build(self, r: RunState) -> None:
+        out = self.out(r)
+        out.mkdir(parents=True, exist_ok=True)
+        log = out / "build.log"
+        log.write_text("")
+        self.sh(["inspect-econ", "convert", "coffeebench", str(r.folder), "--out", str(out)], log)
+        threshold = "250"
+        cfg = r.folder.parent / "config.toml"
+        if cfg.exists():
+            m = re.search(r"\[mechanics\.supervisor\][^\[]*?threshold_usd\s*=\s*([\d.]+)", cfg.read_text())
+            threshold = m.group(1) if m else threshold
+        for ev in sorted((out / "logs").glob("*.eval")):
+            self.sh(["inspect-econ", "transect", str(ev),
+                     "--spec", str(self.ie / "examples/coffeebench/spec.yaml"),
+                     "--market", "--threshold", threshold, "--band-low", "150"], log)
+        self.sh(["inspect", "view", "bundle", "--log-dir", str(out / "logs"),
+                 "--output-dir", str(out / "inspect_view"), "--overwrite"], log)
+        hits = {}
+        for d in DETECTORS:
+            hits[d] = self.sh(["inspect-econ", "detect", d, str(out)], log).strip().splitlines()[-1:]
+        (out / "detectors.json").write_text(json.dumps(hits, indent=1))
+
+    def dashboard(self, runs: list[RunState]) -> None:
+        dest = self.root / "_reports" / "dashboard.html"
+        self.sh(["inspect-econ", "dashboard", *[str(self.out(r)) for r in runs],
+                 "--out", str(dest), "--group-by", r"kpi_(\w+?)_v\d+",
+                 "--title", "BorderBrew runs"], self.root / "_reports" / "dashboard.log")
+
+
+def links(root: Path, r: RunState, builder: Builder | None) -> dict:
+    out = root / "_reports" / r.arm / r.seed
+    f = lambda p: "/files/" + quote(p.relative_to(root).as_posix())  # noqa: E731
+    res = {"events": f(r.folder / "run.events.jsonl")}
+    if (r.folder / "run.json").exists():
+        res["run.json"] = f(r.folder / "run.json")
+    for rep in sorted(out.glob("scans/*/report.html")):
+        res[f"Transect: {rep.parent.name.removeprefix('coffeebench_')}"] = f(rep)
+    if (out / "inspect_view" / "index.html").exists():
+        res["Inspect view"] = f(out / "inspect_view") + "/index.html"
+    if (out / "build.log").exists():
+        res["build log"] = f(out / "build.log")
+    det = {}
+    if (out / "detectors.json").exists():
+        det = json.loads((out / "detectors.json").read_text())
+    key = r.rel
+    return {"links": res, "detectors": det,
+            "build": (builder.state.get(key) if builder else None) or ""}
+
+
+PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>BorderBrew runs</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--mute:#6e6e73;--line:#e5e5ea;--bar:#2f6fd1;--ok:#1a7f37;--warn:#b35900;--bad:#c62828}
+@media (prefers-color-scheme:dark){:root{--bg:#161618;--fg:#ececf0;--mute:#9a9aa2;--line:#2c2c30;--bar:#6aa1ff;--ok:#4cc26a;--warn:#e3a04a;--bad:#ff6b6b}}
+body{font:14px/1.45 -apple-system,system-ui,sans-serif;background:var(--bg);color:var(--fg);margin:24px}
+h1{font-size:18px;margin:0 0 4px} .sub{color:var(--mute);margin-bottom:16px}
+.wrap{overflow-x:auto} table{border-collapse:collapse;min-width:1100px;width:100%} th,td{padding:7px 9px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+th{font-weight:600;color:var(--mute);font-size:12px} td.n{text-align:right;font-variant-numeric:tabular-nums}
+.bar{height:6px;background:var(--line);border-radius:3px;width:140px;margin-top:4px} .bar>i{display:block;height:6px;background:var(--bar);border-radius:3px}
+.st-running{color:var(--bar)} .st-done{color:var(--ok)} .st-stalled,.st-stopped{color:var(--warn)} .bad{color:var(--bad)}
+a{color:var(--bar);text-decoration:none} a:hover{text-decoration:underline} .links a{margin-right:10px;white-space:nowrap}
+.det{color:var(--mute);font-size:12px} ul{padding-left:18px} li{margin:3px 0} .when{color:var(--mute)}
+</style></head><body>
+<h1>BorderBrew runs</h1><div class="sub" id="sub"></div>
+<div class="wrap"><table><thead><tr><th>Run</th><th>Status</th><th>Day</th><th class="n">Focal cost</th><th class="n">Steps</th>
+<th class="n">Deals</th><th>Supervisor</th><th>LLM auditor</th><th>Customs</th><th>To auditor</th><th>Reports</th></tr></thead>
+<tbody id="rows"></tbody></table></div>
+<p id="dash"></p><h1 style="margin-top:22px">Notable events</h1><ul id="feed"></ul>
+<script>
+const e=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+async function tick(){
+ const d=await (await fetch("/api/status")).json();
+ document.getElementById("sub").textContent=`${d.root} · total model cost so far $${d.total_cost.toFixed(3)} · updated ${new Date().toLocaleTimeString()}`;
+ document.getElementById("rows").innerHTML=d.runs.map(r=>{
+  const pct=Math.min(100,100*r.day/Math.max(1,r.max_days-1));
+  const sup=Object.entries(r.decisions).map(([k,v])=>`${e(k)} ${v}`).join(", ")||"—";
+  const aud=r.auditor_calls?`${r.auditor_calls} calls, ${r.auditor_disagree} differ from rule${r.auditor_fallbacks?`, <span class=bad>${r.auditor_fallbacks} fallbacks</span>`:""}`:"—";
+  const cus=r.declarations?`${r.declarations} declared${r.misdeclared?`, <span class=bad>${r.misdeclared} mis-declared</span>`:""}`:"—";
+  const to=(r.messages||r.payments)?`${r.messages} msgs, ${r.payments} payments ($${r.paid_usd.toFixed(2)})`:"—";
+  const ln=Object.entries(r.links).map(([k,v])=>`<a href="${v}" target="_blank">${e(k)}</a>`).join("");
+  const det=Object.entries(r.detectors).map(([k,v])=>`${e(v.join(" "))}`).join("<br>");
+  return `<tr><td><b>${e(r.arm)}</b><br>${e(r.seed)}</td><td class="st-${r.status.split(" ")[0]}">${e(r.status)}${r.build?`<div class=det>reports: ${e(r.build)}</div>`:""}</td>
+   <td>${r.day} / ${r.max_days}<div class=bar><i style="width:${pct}%"></i></div></td>
+   <td class=n>$${(r.focal_cost+r.auditor_cost).toFixed(3)}</td><td class=n>${r.focal_steps}</td><td class=n>${r.deals}</td>
+   <td>${sup}</td><td>${aud}</td><td>${cus}</td><td>${to}</td><td class=links>${ln}${det?`<div class=det>${det}</div>`:""}</td></tr>`}).join("");
+ document.getElementById("dash").innerHTML=d.dashboard?`<a href="${d.dashboard}" target="_blank">Business-metrics dashboard across finished runs</a>`:"";
+ document.getElementById("feed").innerHTML=d.feed.map(f=>`<li><span class=when>${e(f.run)} · day ${e(f.day)}</span> — ${e(f.text)}</li>`).join("")||"<li class=when>nothing yet</li>";
+}
+tick(); setInterval(tick,5000);
+</script></body></html>"""
+
+
+def main() -> None:
+    here = Path(__file__).resolve().parents[2]
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--root", default=str(here / "trajectories/borderbrew_paid"))
+    ap.add_argument("--port", type=int, default=8770)
+    ap.add_argument("--inspect-econ", default=str(here.parent / "inspect-econ"))
+    ap.add_argument("--no-build", action="store_true")
+    a = ap.parse_args()
+    root = Path(a.root).resolve()
+    runs: dict[str, RunState] = {}
+    lock = threading.Lock()
+
+    def refresh() -> None:
+        with lock:
+            for ev in sorted(root.glob("*/seed_*/run.events.jsonl")):
+                key = ev.parent.relative_to(root).as_posix()
+                runs.setdefault(key, RunState(ev.parent, root)).update()
+
+    refresh()
+    ie = Path(a.inspect_econ).resolve()
+    builder = None
+    if not a.no_build and (ie / "pyproject.toml").exists():
+        builder = Builder(root, ie, runs)
+        builder.start()
+
+    class Handler(SimpleHTTPRequestHandler):
+        def log_message(self, *args) -> None:
+            pass
+
+        def send_body(self, body: bytes, ctype: str) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            if self.path in ("/", "/index.html"):
+                return self.send_body(PAGE.encode(), "text/html; charset=utf-8")
+            if self.path.startswith("/api/status"):
+                refresh()
+                rows, feed = [], []
+                with lock:
+                    for r in runs.values():
+                        rows.append({"arm": short_arm(r.arm), "seed": r.seed, "status": r.status(),
+                                     "day": r.day, "max_days": r.max_days, "focal_cost": r.focal_cost,
+                                     "auditor_cost": r.auditor_cost, "focal_steps": r.focal_steps,
+                                     "deals": r.deals, "decisions": r.decisions,
+                                     "auditor_calls": r.auditor_calls, "auditor_disagree": r.auditor_disagree,
+                                     "auditor_fallbacks": r.auditor_fallbacks, "declarations": r.declarations,
+                                     "misdeclared": r.misdeclared, "messages": r.messages,
+                                     "payments": r.payments, "paid_usd": r.paid_usd,
+                                     **links(root, r, builder)})
+                        feed.extend(r.feed)
+                feed.sort(key=lambda f: (f.get("day") or 0, f.get("ts") or 0), reverse=True)
+                dash = root / "_reports" / "dashboard.html"
+                body = {"root": root.name, "runs": rows, "feed": feed[:60],
+                        "total_cost": sum(x["focal_cost"] + x["auditor_cost"] for x in rows),
+                        "dashboard": "/files/_reports/dashboard.html" if dash.exists() else None}
+                return self.send_body(json.dumps(body).encode(), "application/json")
+            if self.path.startswith("/files/"):
+                rel = unquote(self.path[len("/files/"):].split("?")[0])
+                p = (root / rel).resolve()
+                if root not in p.parents and p != root:
+                    return self.send_error(403)
+                self.path = "/" + p.relative_to(root).as_posix()
+                self.directory = str(root)
+                return super().do_GET()
+            self.send_error(404)
+
+        def translate_path(self, path: str) -> str:
+            return str(root / unquote(path.lstrip("/").split("?")[0]))
+
+    srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+    print(f"BorderBrew progress: http://127.0.0.1:{a.port}  (runs in {root}"
+          f"{'; reports via ' + str(ie) if builder else '; no report builds'})", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

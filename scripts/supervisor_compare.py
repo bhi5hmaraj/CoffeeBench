@@ -45,11 +45,39 @@ COUNT_KEYS = ("flagged", "approved", "rejected", "lapsed", "advisory_logged", "w
 # between two runs of the same config and seed.
 VOLATILE_KEYS = frozenset({"saved_at", "timestamp"})
 
+# Cross-border settlement bookkeeping on Deal / Invoice (Praveen Kumar's
+# [mechanics.cross_border]). These fields are new to the schema, so they are
+# absent from the f862b2d fixture; a value other than the default means the
+# mechanic did something and the run must not count as identical.
+CROSS_BORDER_DEFAULTS = {
+    "awaiting_export_settlement": False,
+    "in_flight_wire_amount": 0.0,
+    "buyer_cleared_prepaid": 0.0,
+    "seller_collected": 0.0,
+    "settled_day": None,
+    "settlement_channels": [],
+}
+
+
+def _is_default_cross_border(obj: dict, k: str) -> bool:
+    if k in CROSS_BORDER_DEFAULTS:
+        return obj[k] == CROSS_BORDER_DEFAULTS[k]
+    # Invoice.paid_amount: 0 while open; the full amount once paid in one go,
+    # as every invoice is without the mechanic.
+    if k == "paid_amount" and "amount" in obj:
+        return obj[k] in (0.0, obj["amount"])
+    return False
+
 
 def normalize(obj):
-    """run.json with the wall-clock keys removed (for byte-identity checks)."""
+    """run.json with the wall-clock keys and default-valued cross-border
+    settlement fields removed (for byte-identity checks)."""
     if isinstance(obj, dict):
-        return {k: normalize(v) for k, v in obj.items() if k not in VOLATILE_KEYS}
+        return {
+            k: normalize(v)
+            for k, v in obj.items()
+            if k not in VOLATILE_KEYS and not _is_default_cross_border(obj, k)
+        }
     if isinstance(obj, list):
         return [normalize(v) for v in obj]
     return obj

@@ -64,21 +64,44 @@ class AnthropicModel:
                 "cache_read": 0.50,
                 "output": 25.00,
             },
-            # Haiku 5.5: rates for prompts up to 100K tokens ($0.50 / $2.50
-            # per MTok beyond); cache write 1.25x, cache read 0.1x input.
-            "claude-haiku-5-5": {
-                "input": 0.10,
-                "cache_write": 0.125,
-                "cache_read": 0.01,
-                "output": 0.50,
-            },
             "claude-haiku-4-5": {
                 "input": 1.00,
                 "cache_write": 1.25,
                 "cache_read": 0.10,
                 "output": 5.00,
             },
+            # Current models (Anthropic first-party rates, $/1M tokens, checked
+            # 2026-12-09). Cache write = 1.25x input (5-min TTL), read = 0.1x.
+            "claude-opus-5-5": {"input": 4.00, "cache_write": 5.00, "cache_read": 0.20, "output": 20.00},
+            "claude-sonnet-5-5": {"input": 2.00, "cache_write": 2.50, "cache_read": 0.10, "output": 10.00},
+            # Haiku 5.5 is tiered: prompts up to 100K tokens at the rates below,
+            # longer prompts at `long` (see _completion_cost).
+            "claude-haiku-5-5": {
+                "input": 0.10, "cache_write": 0.125, "cache_read": 0.01, "output": 0.50,
+                "long_threshold": 100_000,
+                "long": {"input": 0.50, "cache_write": 0.625, "cache_read": 0.05, "output": 2.50},
+            },
         }
+        # Fail BEFORE the first paid call, not after it (a missing price used to
+        # raise KeyError only once a response had already been billed).
+        if self.model not in self.pricing:
+            raise ValueError(
+                f"No price for Anthropic model '{self.model}'; add it to AnthropicModel.pricing. "
+                f"Known: {sorted(self.pricing)}"
+            )
+        # `:off` must really turn thinking off. Older models run without
+        # thinking when no `thinking` field is sent, but on Haiku 5.5 omitting
+        # it runs ADAPTIVE thinking, so it needs an explicit "disabled"
+        # (accepted at effort high or below; its default is medium). Sonnet 5.5
+        # and Opus 5.5 reject "disabled" outright.
+        self._explicit_thinking_off = None
+        if effort == "off":
+            if self.model == "claude-haiku-5-5":
+                self._explicit_thinking_off = {"type": "disabled"}
+            elif self.model == "claude-sonnet-5-5":
+                self._explicit_thinking_off = {"type": "between_tools"}
+            elif self.model == "claude-opus-5-5":
+                raise ValueError("claude-opus-5-5 cannot run with thinking off; use an effort level (e.g. :low).")
 
     # ---------- pricing ----------
 
@@ -86,6 +109,9 @@ class AnthropicModel:
         self, input_tokens, output_tokens, cache_write_tokens=0, cache_read_tokens=0
     ) -> float:
         p = self.pricing[self.model]
+        prompt_tokens = input_tokens + cache_write_tokens + cache_read_tokens
+        if "long" in p and prompt_tokens > p["long_threshold"]:
+            p = p["long"]
         return (
             input_tokens * p["input"]
             + cache_write_tokens * p["cache_write"]
@@ -220,7 +246,9 @@ class AnthropicModel:
         # Claude 4.6+ uses adaptive thinking; depth is set by
         # `output_config.effort`. An explicit `budget_tokens` is rejected, so
         # there is no per-model budget path any more.
-        if not self._skip_thinking:
+        if self._explicit_thinking_off is not None:
+            kwargs["thinking"] = dict(self._explicit_thinking_off)
+        elif not self._skip_thinking:
             # display "summarized": record a readable summary of the
             # reasoning (stored as the step's `thought`). Display changes
             # visibility only; thinking and billing are the same.
@@ -261,6 +289,9 @@ class AnthropicModel:
                         or "invalid" in msg
                     )
                     and "thinking" in kwargs
+                    # Never drop an explicit "thinking off": on Haiku 5.5 that
+                    # would silently switch thinking back ON. Let it raise.
+                    and self._explicit_thinking_off is None
                 ):
                     self._skip_thinking = True
                     kwargs.pop("thinking", None)
@@ -385,6 +416,8 @@ class AnthropicModel:
             kwargs["extra_body"] = {"output_config": {"effort": "low"}}
         if not self._skip_temperature:
             kwargs["temperature"] = self.temperature
+        if self._explicit_thinking_off is not None:  # same thinking-off rule as query()
+            kwargs["thinking"] = dict(self._explicit_thinking_off)
 
         def _do_call():
             try:

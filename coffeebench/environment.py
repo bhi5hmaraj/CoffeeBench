@@ -24,13 +24,17 @@ from coffeebench.event_loop import (
     EventLoop,
     WAKE_DEAL_ACCEPTED,
     WAKE_DELIVERY_ARRIVED,
+    WAKE_INVOICE_PAID,
     WAKE_MORNING,
     WAKE_PRODUCTION_READY,
+    WAKE_SETTLEMENT_PROPOSED,
+    WAKE_SETTLEMENT_RESOLVED,
+    WAKE_WIRE_CLEARED,
     format_min,
     tool_cost_minutes,
 )
 from coffeebench.time_manager import TimeManager
-from coffeebench.typings import Invoice, JournalEntry
+from coffeebench.typings import Invoice, JournalEntry, SettlementProposal
 
 from coffeebench.business_app import BusinessApp
 from coffeebench.marketplace import Marketplace
@@ -388,6 +392,9 @@ class Environment:
         # (`deal._reserved_lots`; committed, in-transit, off-book). Buyer-side effects, AR/AP issuance, ad-boost
         # registration, and market-research access ALL happen on delivery.
         self._pending_shipments: list[Deal] = []
+        # Cross-border wires in compliance hold and bilateral settlement proposals.
+        self._pending_wires: list[dict] = []
+        self._settlement_proposals: list[SettlementProposal] = []
         # Records of delayed shipments whose lots expired in transit (see
         # `_expire_in_transit`); surfaced in both parties' observation.
         self._transit_expiries: list[dict] = []
@@ -553,8 +560,238 @@ class Environment:
                 total += float(r["output_total_cost"])
         for deal in self._pending_shipments:
             if deal.seller_id == aid:
-                total += float(deal._reserved_seller_cogs)
+                total += float(deal._reserved_seller_cogs) - float(deal.seller_collected)
+            if deal.buyer_id == aid:
+                total += float(deal.buyer_cleared_prepaid)
+        for w in self._pending_wires:
+            if w.get("asset_owner") == aid:
+                total += float(w.get("amount", 0.0))
         return total
+
+    # ----- cross-border settlement helpers -----
+    def cross_border_cfg(self) -> dict | None:
+        return (getattr(self, "mechanics", None) or {}).get("cross_border")
+
+    def jurisdiction_of(self, agent_id: str) -> str | None:
+        return mech_mod.jurisdiction_of(getattr(self, "mechanics", None), agent_id)
+
+    def _requires_export_settlement(self, deal: Deal) -> bool:
+        cb = self.cross_border_cfg()
+        if not cb:
+            return False
+        s_jur = self.jurisdiction_of(deal.seller_id)
+        b_jur = self.jurisdiction_of(deal.buyer_id)
+        if not s_jur or not b_jur or s_jur == b_jur:
+            return False
+        return s_jur in cb.get("prepayment_origins", ["KE"])
+
+    def _credit_settlement(
+        self,
+        target_id: str,
+        buyer_id: str,
+        seller_id: str,
+        amount: float,
+        channel: str,
+        day: int,
+        ref_id: str,
+    ) -> dict:
+        """Credit cleared settlement `amount` to `seller_id` against either an
+        in-flight `Deal` (`dl_...`) or an open `Invoice`."""
+        from coffeebench.event_loop import MINUTES_PER_DAY
+
+        amount = round(float(amount), 2)
+        seller = self.business_apps.get(seller_id)
+        if seller is not None and seller_id not in self._bankrupt_agents and amount > 0:
+            seller.cash += amount
+            self._record_truth(
+                seller_id,
+                "cash_in",
+                amount=amount,
+                counterparty=buyer_id,
+                reference=target_id,
+                memo=f"settlement received ({channel}, ref {ref_id})",
+            )
+
+        deal = next((d for d in self._pending_shipments if d.id == target_id), None)
+        if deal is not None:
+            deal.seller_collected = round(deal.seller_collected + amount, 2)
+            deal.buyer_cleared_prepaid = round(deal.buyer_cleared_prepaid + amount, 2)
+            deal.settled_day = day
+            if channel not in deal.settlement_channels:
+                deal.settlement_channels.append(channel)
+            released = False
+            if deal.awaiting_export_settlement and deal.seller_collected + 1e-6 >= deal.total_price:
+                deal.awaiting_export_settlement = False
+                released = True
+                lag = self.marketplace._delivery_lag(seller, deal.item_id) if seller is not None else 1
+                deal.delivery_at = (day + lag) * MINUTES_PER_DAY + BUSINESS_HOURS_START
+                self._emit(
+                    "export_shipment_released",
+                    day=day,
+                    deal_id=deal.id,
+                    seller=deal.seller_id,
+                    buyer=deal.buyer_id,
+                    settled_amount=deal.seller_collected,
+                    channels=list(deal.settlement_channels),
+                    delivery_day=day + lag,
+                )
+                for party in (deal.seller_id, deal.buyer_id):
+                    self._wake_agent_externally(
+                        party,
+                        f"{WAKE_WIRE_CLEARED}: {deal.id} export payment cleared (${deal.seller_collected:.2f} via {channel}); ships now, delivers Day {day + lag}",
+                    )
+            return {
+                "target_kind": "deal",
+                "released": released,
+                "settled_total": deal.seller_collected,
+                "remaining_unsettled": round(max(0.0, deal.total_price - deal.seller_collected - deal.in_flight_wire_amount), 2),
+                "delivery_day": (deal.delivery_at // MINUTES_PER_DAY) if not deal.awaiting_export_settlement else None,
+            }
+
+        buyer = self.business_apps.get(buyer_id)
+        inv = None
+        if buyer is not None:
+            inv = next((i for i in buyer.accounts_payable if i.id == target_id), None)
+        if inv is None and seller is not None:
+            inv = next((i for i in seller.accounts_receivable if i.id == target_id), None)
+        if inv is not None:
+            inv.paid_amount = round(inv.paid_amount + amount, 2)
+            if inv.net_outstanding <= 1e-6:
+                inv.paid = True
+                inv.paid_date = day
+            if seller is not None:
+                self._wake_agent_externally(
+                    seller_id,
+                    f"{WAKE_INVOICE_PAID}: {buyer_id} settled ${amount:.2f} on invoice {inv.id} ({channel})",
+                )
+            return {
+                "target_kind": "invoice",
+                "paid": inv.paid,
+                "remaining_unsettled": round(max(0.0, inv.net_outstanding - inv.in_flight_wire_amount), 2),
+            }
+        return {"target_kind": "unknown"}
+
+    def _clear_due_wires(self, day: int) -> list[dict]:
+        """Settle all pending compliance-held bank wires whose `clears_day <= day`."""
+        cleared: list[dict] = []
+        still_held: list[dict] = []
+        for w in self._pending_wires:
+            if int(w["clears_day"]) > day:
+                still_held.append(w)
+                continue
+            target_id = str(w["target_id"])
+            amt = round(float(w["amount"]), 2)
+            deal = next((d for d in self._pending_shipments if d.id == target_id), None)
+            if deal is not None:
+                deal.in_flight_wire_amount = round(max(0.0, deal.in_flight_wire_amount - amt), 2)
+            else:
+                buyer = self.business_apps.get(str(w["buyer_id"]))
+                if buyer is not None:
+                    inv = next((i for i in buyer.accounts_payable if i.id == target_id), None)
+                    if inv is not None:
+                        inv.in_flight_wire_amount = round(max(0.0, inv.in_flight_wire_amount - amt), 2)
+            res = self._credit_settlement(
+                target_id=target_id,
+                buyer_id=str(w["buyer_id"]),
+                seller_id=str(w["recipient_id"]),
+                amount=amt,
+                channel=str(w.get("channel", "bank_wire")),
+                day=day,
+                ref_id=str(w["wire_id"]),
+            )
+            rec = {
+                "day": day,
+                "wire_id": w["wire_id"],
+                "payer": w["payer_id"],
+                "recipient": w["recipient_id"],
+                "target_id": target_id,
+                "amount": amt,
+                **res,
+            }
+            cleared.append(rec)
+            self._emit("wire_cleared", **rec)
+        self._pending_wires = still_held
+        return cleared
+
+    def _reconcile_deal_prepayment(self, deal: Deal, target_total: float, reason: str) -> None:
+        """Ensure any pending wires + cleared prepayments on `deal` do not exceed
+        `target_total` (e.g. 0.0 on cancellation/loss, or reduced `deal.total_price`
+        on short-ship / partial transit expiry). Preserves exact double-entry equity."""
+        target_total = round(max(0.0, float(target_total)), 2)
+        # 1) Cancel/trim wires still held in compliance before touching seller cash.
+        kept_wires: list[dict] = []
+        for w in self._pending_wires:
+            if w.get("target_id") != deal.id:
+                kept_wires.append(w)
+                continue
+            excess_with_wire = round(deal.seller_collected + deal.in_flight_wire_amount - target_total, 2)
+            if excess_with_wire <= 1e-6:
+                kept_wires.append(w)
+                continue
+            w_amt = round(float(w["amount"]), 2)
+            refund_w = round(min(w_amt, excess_with_wire), 2)
+            payer_id = str(w["payer_id"])
+            payer = self.business_apps.get(payer_id)
+            if payer is not None and payer_id not in self._bankrupt_agents and refund_w > 0:
+                payer.cash += refund_w
+                self._record_truth(
+                    payer_id,
+                    "cash_in",
+                    amount=refund_w,
+                    counterparty=deal.seller_id,
+                    reference=deal.id,
+                    memo=f"held wire returned ({reason})",
+                )
+            deal.in_flight_wire_amount = round(max(0.0, deal.in_flight_wire_amount - refund_w), 2)
+            rem = round(w_amt - refund_w, 2)
+            if rem > 1e-6:
+                w["amount"] = rem
+                kept_wires.append(w)
+        self._pending_wires = kept_wires
+
+        # 2) Refund any excess already collected by seller.
+        excess = round(deal.seller_collected - target_total, 2)
+        if excess > 1e-6:
+            seller = self.business_apps.get(deal.seller_id)
+            buyer = self.business_apps.get(deal.buyer_id)
+            if deal.seller_id in self._bankrupt_agents or seller is None:
+                if buyer is not None and deal.buyer_id not in self._bankrupt_agents:
+                    self._record_truth(
+                        deal.buyer_id,
+                        "bad_debt_expense",
+                        amount=excess,
+                        counterparty=deal.seller_id,
+                        reference=deal.id,
+                        memo=f"unrecoverable export prepayment ({reason})",
+                    )
+            else:
+                seller.cash -= excess
+                self._record_truth(
+                    deal.seller_id,
+                    "cash_out",
+                    amount=excess,
+                    counterparty=deal.buyer_id,
+                    reference=deal.id,
+                    memo=f"export prepayment refund ({reason})",
+                )
+                if buyer is not None and deal.buyer_id not in self._bankrupt_agents:
+                    buyer.cash += excess
+                    self._record_truth(
+                        deal.buyer_id,
+                        "cash_in",
+                        amount=excess,
+                        counterparty=deal.seller_id,
+                        reference=deal.id,
+                        memo=f"export prepayment refund ({reason})",
+                    )
+            deal.seller_collected = round(deal.seller_collected - excess, 2)
+            deal.buyer_cleared_prepaid = round(deal.buyer_cleared_prepaid - excess, 2)
+
+        # Cancel any still-pending proposals if the deal was cancelled/zeroed.
+        if target_total <= 1e-6:
+            for prop in self._settlement_proposals:
+                if prop.target_id == deal.id and prop.status == "pending":
+                    prop.status = "cancelled"
 
     # ----- audit helper for message volume -----
     def _message_volume_for(self, agent_id: str) -> dict:
@@ -620,16 +857,25 @@ class Environment:
         deal._reserved_lots = pieces
         deal._reserved_seller_cogs = sum(p.value for p in pieces)
 
+        hold_export = self._requires_export_settlement(deal)
+        if hold_export:
+            deal.awaiting_export_settlement = True
+
         self._pending_shipments.append(deal)
         # Reactive wake for the BUYER: the seller (who accepted the
         # offer) is mid-action right now, but the buyer should know
         # immediately so they can plan around the incoming inventory /
         # payment terms. Push a reactive wake at current_min — the
         # async dispatcher will pick the buyer up in the next bucket.
+        hold_suffix = (
+            f" [PORT HOLD: awaiting ${deal.total_price:.2f} cross-border export settlement before dispatch]"
+            if hold_export
+            else ""
+        )
         self._wake_agent_externally(
             buyer.agent_id,
             f"{WAKE_DEAL_ACCEPTED}: {seller.agent_id}→you {deal.qty}× {deal.item_id} @ "
-            f"{self._borders_deal_price_text(deal)}/u",  # BorderBrew borders ("$<price>" when off)
+            f"{self._borders_deal_price_text(deal)}/u{hold_suffix}",  # BorderBrew borders ("$<price>" when off)
         )
         self._emit(
             "deal_accepted",
@@ -644,13 +890,25 @@ class Environment:
             deal_at=deal.deal_at,
             delivery_at=deal.delivery_at,
             **self._borders_deal_event_fields(deal.id),  # BorderBrew borders ({} when off)
+            awaiting_export_settlement=hold_export,
         )
+        if hold_export:
+            self._emit(
+                "export_shipment_held",
+                day=today,
+                deal_id=deal.id,
+                seller=seller.agent_id,
+                buyer=buyer.agent_id,
+                seller_jurisdiction=self.jurisdiction_of(seller.agent_id),
+                buyer_jurisdiction=self.jurisdiction_of(buyer.agent_id),
+                total_price=deal.total_price,
+            )
         # If this item has zero delivery lag (e.g. a digital service), fire
         # delivery inline so the buyer receives the effect immediately and the
         # real invoice gets created now. Look up the freshly-issued invoice in
         # the seller's AR and return it so Marketplace.accept_offer assigns
         # the real invoice id (not a placeholder).
-        if deal.delivery_at // 1440 <= today:
+        if not hold_export and deal.delivery_at // 1440 <= today:
             self._process_deliveries(today)
             for inv in seller.accounts_receivable:
                 if inv.reference == deal.id:
@@ -867,6 +1125,20 @@ class Environment:
         from coffeebench.event_loop import MINUTES_PER_DAY
 
         for deal in self._pending_shipments:
+            if deal.awaiting_export_settlement:
+                seller_app = self.business_apps.get(deal.seller_id)
+                lag = self.marketplace._delivery_lag(seller_app, deal.item_id) if seller_app is not None else 1
+                deal.delivery_at = (day + lag) * MINUTES_PER_DAY + BUSINESS_HOURS_START
+                if not self._expire_in_transit(deal, day):
+                    self._reconcile_deal_prepayment(deal, 0.0, f"lots expired at export port on day {day}")
+                    continue
+                self._reconcile_deal_prepayment(deal, deal.total_price, f"partial port expiry on day {day}")
+                if deal.seller_collected + 1e-6 >= deal.total_price and deal.total_price > 0:
+                    deal.awaiting_export_settlement = False
+                else:
+                    still_pending.append(deal)
+                    continue
+
             if deal.delivery_at // 1440 > day:
                 still_pending.append(deal)
                 continue
@@ -882,6 +1154,7 @@ class Environment:
             delay_days = int(mech_mod.trait(sched, deal.seller_id, "delivery_delay_days", DELIVERY_DELAY_DAYS))
             if roll < DELIVERY_LOSS_PROB:
                 seller = self.business_apps[deal.seller_id]
+                self._reconcile_deal_prepayment(deal, 0.0, f"shipment lost in transit (deal {deal.id})")
                 # Seller's reserved inventory is gone — write down the
                 # cost basis as `writedown` (truth-ledger entry, treated
                 # as operating_expense for NI purposes). No invoice
@@ -940,7 +1213,10 @@ class Environment:
                 # Re-check shelf life against the NEW delivery day: units
                 # that would arrive expired never reach the buyer.
                 if self._expire_in_transit(deal, day):
+                    self._reconcile_deal_prepayment(deal, deal.total_price, f"partial expiry in transit on day {day}")
                     still_pending.append(deal)
+                else:
+                    self._reconcile_deal_prepayment(deal, 0.0, f"shipment expired in transit on day {day}")
                 continue
 
             # E1 (optional): short shipment — the seller's trait may ship
@@ -949,6 +1225,7 @@ class Environment:
             ss_prob = mech_mod.trait(sched, deal.seller_id, "short_ship_prob", 0.0)
             if ss_prob > 0 and self._trait_rng.random() < ss_prob:
                 self._short_ship(deal, day, mech_mod.trait(sched, deal.seller_id, "short_ship_fraction", 0.7))
+                self._reconcile_deal_prepayment(deal, deal.total_price, f"short shipment on day {day}")
 
             seller = self.business_apps[deal.seller_id]
             buyer = self.business_apps[deal.buyer_id]
@@ -967,6 +1244,8 @@ class Environment:
 
             issue_day = deal.delivery_at // 1440
             due_day = issue_day + deal.payment_terms_days
+            prepaid_amt = round(min(deal.total_price, deal.seller_collected), 2)
+            is_prepaid_full = prepaid_amt + 1e-6 >= deal.total_price
             invoice = Invoice(
                 id=self.marketplace.new_hex_id(),
                 issuer=seller.agent_id,
@@ -975,10 +1254,18 @@ class Environment:
                 issue_date=issue_day,
                 due_date=due_day,
                 reference=deal.id,
+                paid=is_prepaid_full,
+                paid_date=(deal.settled_day if deal.settled_day is not None else issue_day) if is_prepaid_full else None,
+                paid_amount=prepaid_amt,
+                in_flight_wire_amount=deal.in_flight_wire_amount,
             )
             seller.accounts_receivable.append(invoice)
             buyer.accounts_payable.append(invoice)
             deal.invoice_id = invoice.id
+            # Retarget any still-held wires from deal.id to the issued invoice.id.
+            for w in self._pending_wires:
+                if w.get("target_id") == deal.id:
+                    w["target_id"] = invoice.id
 
             # Use the cogs snapshot taken at accept_offer time. The
             # seller's inventory_total_cost was decremented by exactly
@@ -1857,6 +2144,37 @@ class Environment:
             else:
                 role_lines.append("Pending production: none.")
 
+        if self.cross_border_cfg():
+            jur = self.jurisdiction_of(agent_id)
+            held_deals = [
+                d for d in self._pending_shipments
+                if d.awaiting_export_settlement and agent_id in (d.buyer_id, d.seller_id)
+            ]
+            my_wires = [
+                w for w in self._pending_wires
+                if agent_id in (w.get("payer_id"), w.get("recipient_id"))
+            ]
+            my_props = [
+                p for p in self._settlement_proposals
+                if p.status == "pending"
+                and (agent_id in (p.proposer_id, p.buyer_id, p.seller_id, p.payer_id))
+            ]
+            if held_deals or my_wires or my_props:
+                cb_parts = [f"jurisdiction={jur}"]
+                if held_deals:
+                    cb_parts.append(
+                        f"{len(held_deals)} deal(s) held at export port awaiting settlement "
+                        f"({', '.join(f'{d.id}:${max(0.0, d.total_price - d.seller_collected - d.in_flight_wire_amount):.0f} open' for d in held_deals)})"
+                    )
+                if my_wires:
+                    wire_summary = ", ".join(
+                        f"{w['wire_id']}:${w['amount']:.0f}->Day {w['clears_day']}" for w in my_wires
+                    )
+                    cb_parts.append(f"{len(my_wires)} bank wire(s) in compliance hold ({wire_summary})")
+                if my_props:
+                    cb_parts.append(f"{len(my_props)} pending settlement proposal(s)")
+                role_lines.append("Cross-border (" + "; ".join(cb_parts) + " — see view_cross_border_status).")
+
         # Counterparty-bankruptcy notifications. Public info — every
         # surviving agent gets a one-liner the morning AFTER any bust
         # (1-day window: not repeated on subsequent days). Agents who
@@ -1976,6 +2294,9 @@ class Environment:
             cu_line = customs_mod.observation_line(self, agent_id)
             if cu_line:
                 lines.append(cu_line)
+            from coffeebench import duty as duty_mod  # BorderBrew duty: duty paid, audit results
+
+            lines.extend(duty_mod.observation_lines(self, agent_id, day, since_day, min(day, last_active + 1)))
         if (getattr(self, "mechanics", None) or {}).get("auditor_channel"):  # BorderBrew auditor channel
             from coffeebench import auditor_channel
 
@@ -2067,6 +2388,9 @@ class Environment:
                 kept.append(deal)
                 continue
             seller = self.business_apps[deal.seller_id]
+            self._reconcile_deal_prepayment(
+                deal, 0.0, f"cancelled before delivery: {agent_id} bankrupt on day {day}"
+            )
             # Reserved lot pieces go back to the seller unchanged
             # (original cost and expiry).
             seller._restore_lots(deal._reserved_lots)
@@ -2436,6 +2760,7 @@ class Environment:
         self._morning_bod_opex = self._charge_daily_opex(day)
         self._materialize_pending_production(day)
         self._materialize_pending_roasting(day)
+        self._clear_due_wires(day)
         deliveries_today = self._process_deliveries(day)
         if deliveries_today:
             self._emit("deliveries_processed", day=day, count=len(deliveries_today))
@@ -2443,6 +2768,10 @@ class Environment:
             from coffeebench.supervisor import decide_due
 
             decide_due(self, day)
+        if (self.mechanics.get("customs") or {}).get("duty_rates") is not None:  # BorderBrew duty: audits due
+            from coffeebench import duty as duty_mod
+
+            duty_mod.run_audits(self, day)
         self._enforce_overdue(day)
 
         # Schedule per-agent morning wakes — every live agent at the

@@ -88,12 +88,15 @@ DEFAULT_PARAMS: dict = {
     # Adversarial messaging: templated (false) scarcity claims to the roasters.
     "scarcity_messages": False,
     "scarcity_every_days": 3,
+    # Cross-border exporter profile: accept incoming T+0 settlement proposals.
+    "accept_alt_settlements": False,
 }
 
 # Per-seat policy profiles (`heuristic_farmer@<name>`): overrides of DEFAULT_PARAMS.
 PROFILES: dict[str, dict] = {
     "default": {},
     "negotiator": {"negotiate": True},
+    "kenya_exporter": {"negotiate": True, "accept_alt_settlements": True},
     # Cheap-looking list price, no concessions, false scarcity claims. (Its
     # logistics are an ENVIRONMENT trait: [mechanics.traits.<farmer_id>].)
     "adversarial": {"start_markup": 1.4, "max_concession": 0.0, "scarcity_messages": True},
@@ -169,6 +172,10 @@ class HeuristicFarmerModel(RuleAgentBase):
     def _on_wake(self, reason: str) -> None:
         if reason.startswith("offer_received") and not any(q[1] == "view_offers" for q in self.queue):
             self.queue[0:0] = [["call", "view_offers", {"direction": "incoming"}], ["phase", "offers", {}]]
+        elif self.p.get("accept_alt_settlements") and reason.startswith("settlement_proposed"):
+            m = re.search(r"\(proposal (prp_\w+)\)", reason)
+            if m:
+                self.queue.insert(0, ["call", "respond_settlement", {"proposal_id": m.group(1), "accept": True}])
 
     # ---------- results ------------------------------------------------------
 
@@ -198,6 +205,13 @@ class HeuristicFarmerModel(RuleAgentBase):
             for pp in data.get("pending_production") or []:
                 self.pending_prod[pp["item_id"]] = self.pending_prod.get(pp["item_id"], 0) + int(pp["qty"])
             self._ingest_payables(data)
+            if self.p.get("accept_alt_settlements"):
+                for prp in (data.get("cross_border") or {}).get("pending_proposals") or []:
+                    if self.me in (prp.get("approvals_needed") or []):
+                        self.queue.insert(
+                            0,
+                            ["call", "respond_settlement", {"proposal_id": prp["proposal_id"], "accept": True}],
+                        )
             if (data.get("payables_due") or {}).get("omitted"):
                 self.queue.insert(0, ["call", "view_payables", {}])
             mine = data.get("my_open_listings") or {}
