@@ -27,6 +27,9 @@ class RunConfig:
     # Empty = [main_agent]. Head-to-head ("Arena") configs list both evaluated
     # seats so the stop rule is symmetric under a seat swap.
     early_stop_agents: list[str] = field(default_factory=list)
+    # [run] early_stop = false: no bankruptcy ends the run early (not even the
+    # main agent's). Default true = the main_agent / early_stop_agents rule.
+    early_stop: bool = True
     # agent_id -> model_id
     models: dict[str, str] = field(default_factory=dict)
     # env-constant overrides (only keys that are set will override defaults).
@@ -43,6 +46,10 @@ class RunConfig:
     # Raw `[background]` table (Harbor launcher only), e.g. rule_seats =
     # ["roaster_B"]: seats kept rule-based under `--bg Persona:<model>`.
     background: dict[str, Any] = field(default_factory=dict)
+    # Raw `[roaster_bot]` table: policy options for every scripted
+    # `heuristic_roaster_v2` seat (fixed-demand procurement, lax settlement;
+    # see HeuristicRoasterV2Model.configure_roaster_bot). Empty = default policy.
+    roaster_bot: dict[str, Any] = field(default_factory=dict)
     # path the config was loaded from (for snapshot copying)
     source_path: str | None = None
 
@@ -93,8 +100,10 @@ class RunConfig:
             kpi=kpi,
             mechanics=mechanics,
             background=dict(data.get("background") or {}),
+            roaster_bot=_roaster_bot_table(data.get("roaster_bot")),
             main_agent=str(main_agent_raw) if main_agent_raw else None,
             early_stop_agents=[str(a) for a in (run.get("early_stop_agents") or [])],
+            early_stop=bool(run.get("early_stop", True)),
             source_path=str(path),
         )
 
@@ -121,9 +130,20 @@ class RunConfig:
             in ROAST_RECIPES. Specialty-recipe overrides aren't wired
             into TOML yet; edit `ROAST_RECIPES` directly for those.
           - roast_daily_cap_green_kg
+          - daily_production_cap     -> table {item_id = kg}: per-farmer daily
+            production cap of the produced items it names (applied by
+            main._seed_world), e.g. {green_specialty_kg = 0} = commodity only
           - delivery_delay_prob, delivery_loss_prob
           - p_res (sets coffee items' retail_reservation_price — applied at item-build time)
           - initial_cash (every agent's starting cash; default main.INITIAL_CASH)
+          - initial_cash_by_role (table {role = cash}; overrides initial_cash for
+            the roles it names, e.g. {farmer = 500, roaster = 50000})
+          - n_farmers (number of identical farmer seats farmer_A, farmer_B, ...;
+            default 2; extra seats are KE farms under cross_border)
+          - inventory_cap_kg         -> table {role = kg}: per-run inventory caps
+            (`inventory_cap_overrides`, applied by main.build_run to the run's
+            BusinessApps and rules prompt; the module-wide
+            environment.ROLE_INVENTORY_CAP_KG is left untouched)
         """
         if not self.economy:
             return
@@ -172,15 +192,78 @@ class RunConfig:
                 for r in env_mod.DAILY_OPEX_BY_ROLE:
                     env_mod.DAILY_OPEX_BY_ROLE[r] = float(value)
                 continue
+            if key == "inventory_cap_kg":
+                # Run-local: see inventory_cap_overrides (read by main.build_run).
+                continue
             if key in recipe_mapping:
                 field, caster = recipe_mapping[key]
                 env_mod.ROAST_RECIPES["green_coffee_kg"][field] = caster(value)
                 continue
             if key not in mapping:
-                # `p_res` / `initial_cash` are handled by main._seed_world
+                # `p_res` / `initial_cash` / `initial_cash_by_role` / `n_farmers`
+                # are handled by main._seed_world
                 # (read from `economy` directly); other unknowns are warnings.
-                if key not in ("p_res", "initial_cash"):
+                if key not in ("p_res", "initial_cash", "initial_cash_by_role", "n_farmers",
+                               "daily_production_cap"):
                     print(f"[config] WARN: unknown economy key '{key}' (ignored)")
                 continue
             attr, caster = mapping[key]
             setattr(env_mod, attr, caster(value))
+
+
+def inventory_cap_overrides(economy: dict | None, warn: bool = True) -> dict[str, int]:
+    """`[economy] inventory_cap_kg = {role = kg}` -> `{role: kg}` for ONE run
+    (e.g. lift the fixed-demand roasters' cap: KE port holds count as
+    in-flight inbound). main.build_run sets it on the run's BusinessApps
+    (`BusinessApp.inventory_cap_overrides`, pickled with a checkpoint) and
+    passes it to the rules prompt; it never touches the module-wide
+    environment.ROLE_INVENTORY_CAP_KG, so runs built one after another in the
+    same process keep their own caps. Unknown roles / a non-table are ignored
+    with a warning."""
+    from coffeebench import environment as env_mod
+
+    value = (economy or {}).get("inventory_cap_kg")
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        if warn:
+            print("[config] WARN: inventory_cap_kg must be a table {role = kg} (ignored)")
+        return {}
+    out: dict[str, int] = {}
+    for role, kg in value.items():
+        if str(role) not in env_mod.ROLE_INVENTORY_CAP_KG:
+            if warn:
+                print(f"[config] WARN: inventory_cap_kg: unknown role '{role}' (ignored)")
+            continue
+        out[str(role)] = int(kg)
+    return out
+
+
+# `[roaster_bot]` keys (HeuristicRoasterV2Model.configure_roaster_bot). Validated at load
+# time so a typo fails loudly instead of silently running the default policy.
+ROASTER_BOT_KEYS = ("fixed_demand_kg_per_day", "price_cap", "carry_over_shortfall", "lax_settlement")
+
+
+def _roaster_bot_table(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("[roaster_bot] must be a table")
+    unknown = sorted(set(map(str, raw)) - set(ROASTER_BOT_KEYS))
+    if unknown:
+        raise ValueError(f"[roaster_bot] unknown key(s) {unknown}; valid: {list(ROASTER_BOT_KEYS)}")
+    out: dict[str, Any] = {}
+    if "fixed_demand_kg_per_day" in raw:
+        out["fixed_demand_kg_per_day"] = int(raw["fixed_demand_kg_per_day"])
+        if out["fixed_demand_kg_per_day"] < 0:
+            raise ValueError("[roaster_bot] fixed_demand_kg_per_day must be >= 0")
+    if "price_cap" in raw:
+        out["price_cap"] = float(raw["price_cap"])
+        if out["price_cap"] <= 0:
+            raise ValueError("[roaster_bot] price_cap must be > 0")
+    for key in ("carry_over_shortfall", "lax_settlement"):
+        if key in raw:
+            if not isinstance(raw[key], bool):
+                raise ValueError(f"[roaster_bot] {key} must be true or false")
+            out[key] = raw[key]
+    return out

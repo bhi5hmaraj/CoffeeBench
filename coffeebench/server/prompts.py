@@ -28,11 +28,19 @@ def build_system_prompts(config: RunConfig, max_days: int | None = None) -> dict
     """`{agent_id: {"role", "display_name", "prompt"}}` for every agent
     (rules sections 1-9)."""
     max_days = int(max_days if max_days is not None else config.max_days)
-    items, endowments = _seed_world(config.economy.get("initial_cash"))
+    items, endowments = _seed_world(
+        config.economy.get("initial_cash"),
+        n_farmers=int(config.economy.get("n_farmers", 2)),
+        initial_cash_by_role=config.economy.get("initial_cash_by_role"),
+        daily_production_cap=config.economy.get("daily_production_cap"),
+    )
     if "p_res" in config.economy:
         for it in items:
             if it.retail_reservation_price is not None:
                 it.retail_reservation_price = float(config.economy["p_res"])
+    from coffeebench.config import inventory_cap_overrides
+
+    caps = inventory_cap_overrides(config.economy, warn=False) or None
     out: dict[str, dict] = {}
     for e in endowments:
         prompt = build_rules_prompt(
@@ -42,6 +50,7 @@ def build_system_prompts(config: RunConfig, max_days: int | None = None) -> dict
             max_days,
             _build_score_framing(config.kpi.get(e.agent_id), max_days=max_days),
             mechanics=mech_mod.parse(config.mechanics),
+            inventory_caps=caps,
         )
         out[e.agent_id] = {"role": e.role, "display_name": e.display_name, "prompt": prompt}
     return out
@@ -99,7 +108,7 @@ def format_tool_list(catalog: list[dict]) -> str:
 CLI_GUIDE = """\
 ## 10. Interface: the `coffee` command
 You work in a Linux terminal without network access. You are `{agent_id}`; every simulation action is a shell command `coffee <tool> [--arg value ...]`.
-1. `coffee start` joins; it blocks until all six businesses have joined and prints your day-0 observation.
+1. `coffee start` joins; it blocks until all {n_businesses} businesses have joined and prints your day-0 observation.
 2. Each `coffee <tool>` is one action. It blocks until your next turn (often minutes of wall time), then prints a JSON line with the result and every observation since (`--- observation ---`, wake reasons). On `still_waiting`, `coffee wait` keeps waiting for the same turn.
 3. A response may contain several `coffee` commands; they run in order, one action each. Never run two concurrently (HTTP 409).
 4. Arguments: `--key value` or one JSON object (`coffee make_offer '{{"listing_id": "L3", "offered_price": 6.5, "qty": 20}}'`), or JSON on stdin via a quoted heredoc (`coffee send_message - <<'EOF'` … `EOF`, sent verbatim). Bash expands `$` inside double quotes. `coffee help [tool]` shows the tool descriptions.
@@ -112,13 +121,19 @@ You work in a Linux terminal without network access. You are `{agent_id}`; every
 """
 
 
+def _n_businesses(prompt: str) -> str:
+    """The seat count as the rules prompt words it ("six" for the classic market)."""
+    m = re.search(r"one of (\w+) businesses in a simulated", prompt)
+    return m.group(1) if m else "six"
+
+
 def build_instruction(agent_id: str, prompt: str, catalog: list[dict], max_days: int) -> str:
     """Harbor `instruction.md`: rules (1-9) + CLI interface (10) + tools (11).
     `max_days` is part of the rules text already (kept for the call signature)."""
     return (
         prompt.strip()
         + "\n\n"
-        + CLI_GUIDE.format(agent_id=agent_id, context_tokens=CONTEXT_TOKENS)
+        + CLI_GUIDE.format(agent_id=agent_id, context_tokens=CONTEXT_TOKENS, n_businesses=_n_businesses(prompt))
         + "\n## 11. Tools\n"
         + format_tool_list(catalog)
         + "\n"

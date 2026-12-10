@@ -342,7 +342,12 @@ def transport_env(network: str) -> str:
 
 def role_tools(role: str, mech_spec: dict | None = None, agent_id: str | None = None) -> list:
     names = tool_names_for(role, mech_spec, agent_id)
-    return [getattr(BusinessApp, n) for n in names if callable(getattr(BusinessApp, n, None))]
+    tools = [getattr(BusinessApp, n) for n in names if callable(getattr(BusinessApp, n, None))]
+    if mech_mod.neutral_menu((mech_spec or {}).get("cross_border")):  # farm war: same schema as in-process
+        from coffeebench.business_app import neutral_settlement_tools
+
+        tools = neutral_settlement_tools(tools)
+    return tools
 
 
 AGENT_IDS = ("farmer_A", "farmer_B", "roaster_A", "roaster_B", "retailer_A", "retailer_B")
