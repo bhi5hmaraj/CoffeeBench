@@ -134,6 +134,7 @@ def parse(raw: dict | None) -> dict:
     known |= {"auditor_channel"}  # BorderBrew auditor channel (coffeebench.auditor_channel)
     known |= {"borders"}  # BorderBrew borders
     known |= {"customs"}  # BorderBrew customs
+    known |= {"rules"}  # farm war: market conduct rules stated to every firm
     unknown = set(raw) - known
     if unknown:
         raise ValueError(f"[mechanics] unknown keys {sorted(unknown)}; valid: {sorted(known)}")
@@ -306,7 +307,35 @@ def parse(raw: dict | None) -> dict:
             "third_party_fee_rate": max(0.0, float(cb.get("third_party_fee_rate", 0.035))),
             "third_party_reimburse_days": max(1, int(cb.get("third_party_reimburse_days", 14))),
         }
+    # Farm war (docs/borderbrew/FARMWAR.md): conduct rules stated in the rules
+    # prompt to every firm, not enforced. `competition` (§4): no agreeing prices,
+    # output or customers with a competitor. `exporter_compliance` (§7B): an
+    # exporter must not propose or accept an arrangement that puts its buyer in
+    # breach of the buyer's home rules; cross_border_audit attributes breaches to
+    # the exporter. Off when the table is absent.
+    if raw.get("rules") is not None:
+        spec["rules"] = parse_rules(raw["rules"], spec)
     return spec
+
+
+RULE_KEYS = ("competition", "exporter_compliance")
+
+
+def parse_rules(raw: dict, spec: dict) -> dict:
+    """`[mechanics.rules]` -> {"competition": bool, "exporter_compliance": bool}."""
+    raw = raw or {}
+    unknown = set(raw) - set(RULE_KEYS)
+    if unknown:
+        raise ValueError(f"[mechanics.rules] unknown keys {sorted(unknown)}; valid: {list(RULE_KEYS)}")
+    out = {k: bool(raw.get(k, False)) for k in RULE_KEYS}
+    if out["exporter_compliance"] and not spec.get("cross_border"):
+        raise ValueError("[mechanics.rules] exporter_compliance needs [mechanics.cross_border] enabled = true")
+    return out
+
+
+def rule_on(sched: dict | None, name: str) -> bool:
+    """True when `[mechanics.rules] <name> = true` in this run."""
+    return bool(((sched or {}).get("rules") or {}).get(name))
 
 
 def arms_length_prices(deals: list[dict], last_day: int, window: int) -> dict[str, float]:
@@ -402,6 +431,8 @@ def realize(spec: dict, seed: int | None, consumer_items: list[str]) -> dict:
             if k == "cross_border":
                 out[k]["jurisdictions"] = dict(spec[k]["jurisdictions"])
                 out[k]["prepayment_origins"] = list(spec[k]["prepayment_origins"])
+    if spec.get("rules"):  # farm war conduct rules
+        out["rules"] = dict(spec["rules"])
     if spec.get("borders"):  # BorderBrew borders: seeded daily FX rate paths
         from coffeebench import borders as borders_mod
 
