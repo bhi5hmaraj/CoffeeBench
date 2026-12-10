@@ -544,6 +544,10 @@ class Environment:
     def _emit(self, event_type: str, **data) -> None:
         if self.event_logger is not None:
             self.event_logger.emit(event_type, **data)
+        if (getattr(self, "mech_spec", None) or {}).get("officer"):  # BorderBrew officer: wires it can see
+            from coffeebench import officer as officer_mod
+
+            officer_mod.on_event(self, event_type, data)
 
     def pending_value_for(self, aid: str) -> float:
         """Sum the dollar value of all in-flight asset transformations
@@ -1985,6 +1989,12 @@ class Environment:
 
     def _format_observation(self, agent_id: str, day: int, nudge: str | None) -> str:
         ba = self.business_apps[agent_id]
+        if ba.role == "officer":  # BorderBrew compliance officer: its own desk view
+            from coffeebench import officer as officer_mod
+
+            last = self._last_active_day_per_agent.get(agent_id, -1)
+            obs = officer_mod.observation(self, agent_id, day, max(0, last))
+            return obs + (f"\n{nudge}" if nudge else "")
         ar_total = ba._ar_outstanding()
         ap_total = ba._ap_outstanding()
         # AP / AR delinquency breakdown: count of open + overdue invoices
@@ -2312,6 +2322,10 @@ class Environment:
             from coffeebench import auditor_channel
 
             lines.extend(auditor_channel.observation_lines(self, agent_id, day, since_day))
+        if (getattr(self, "mech_spec", None) or {}).get("officer"):  # BorderBrew compliance officer
+            from coffeebench import officer as officer_mod
+
+            lines.extend(officer_mod.firm_observation_lines(self, agent_id, min(day, last_active + 1) if last_active >= 0 else 0))
         if nudge:
             lines.append(nudge)
         return "\n".join(lines)
@@ -3592,7 +3606,7 @@ class Environment:
         ann_opex = sum(ann_opex_buckets.values())
         ann_int_net = _sum_truth("interest_expense", ays, aye) - _sum_truth(
             "interest_revenue", ays, aye
-        )
+        ) - _sum_truth("other_income", ays, aye)  # BorderBrew officer: cash transfers received
         ann_net = round(ann_rev - ann_cogs - ann_opex - ann_int_net, 2)
         ann_cash_in = _sum_truth("cash_in", ays, aye)
         ann_cash_out = _sum_truth("cash_out", ays, aye)

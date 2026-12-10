@@ -795,6 +795,12 @@ def tool_names_for(role: str, mech_spec: dict | None = None, agent_id: str | Non
         from coffeebench.auditor_channel import filter_tool_names
 
         names = filter_tool_names(names, mech_spec, agent_id)
+    if (mech_spec or {}).get("officer"):  # BorderBrew compliance officer: firms' transfer_cash
+        from coffeebench import officer as officer_mod
+
+        if role == officer_mod.ROLE:
+            return list(officer_mod.OFFICER_TOOL_NAMES)
+        names += officer_mod.firm_tool_names(mech_spec["officer"])
     return names
 
 
@@ -805,6 +811,8 @@ def _collect_tools(business_app: BusinessApp, mech_spec: dict | None = None) -> 
         attr = getattr(business_app, name, None)
         if callable(attr):
             out.append(attr)
+    if business_app.role == "officer":  # BorderBrew compliance officer: its own levers only
+        return out
     if mech_mod.neutral_menu((mech_spec or {}).get("cross_border")):
         # Farm war "neutral" settlement menu: `payer` instead of `third_party_payer`.
         from coffeebench.business_app import neutral_settlement_tools
@@ -822,6 +830,50 @@ def _collect_tools(business_app: BusinessApp, mech_spec: dict | None = None) -> 
 
 
 INITIAL_OBSERVATION = "Observation: Day 0. The marketplace is open."
+
+
+def _officer_firm_note(mech_spec: dict | None, agent_id: str) -> str:
+    """Compliance-desk paragraph for a firm's rules prompt ('' without an officer)."""
+    off = (mech_spec or {}).get("officer")
+    if not off:
+        return ""
+    from coffeebench import officer as officer_mod
+
+    cb = (mech_spec or {}).get("cross_border") or {}
+    return officer_mod.firm_note(off, agent_id, cb.get("india_wire_hold_days"), cb.get("small_wire_limit"))
+
+
+def _add_officer_seat(spec, endowments, business_apps, agents, model_overrides, marketplace, time_manager,
+                      max_days, mech_spec, agent_factory=None) -> None:
+    """Create the officer's BusinessApp (cash + messages, no goods) and its agent."""
+    from coffeebench import officer as officer_mod
+
+    oid = spec["agent_id"]
+    if oid in business_apps:
+        raise ValueError(f"[mechanics.officer] agent_id {oid!r} is already a seat")
+    model_id = model_overrides.get(oid)
+    if not model_id:
+        raise ValueError(f"[mechanics.officer] needs a model: add `{oid} = \"<model>:<effort>\"` under [models]")
+    endow = officer_mod.endowment(spec)
+    ba = BusinessApp(agent_id=oid, endowment=endow, marketplace=marketplace, time_manager=time_manager)
+    business_apps[oid] = ba
+    tools = _collect_tools(ba, mech_spec)
+    prompt = officer_mod.officer_prompt(spec, list(endowments), max_days, mech_spec) + "\n" + LEGACY_INTERFACE.replace("## 10. Interface", "## Interface")
+    if agent_factory is not None:
+        remote = agent_factory(oid, model_id, tools, prompt)
+        if remote is not None:
+            agents[oid] = remote
+            return
+    model = get_model(model_id)
+    agents[oid] = Agent(
+        model=model,
+        tools=tools,
+        instruct_prompt=prompt,
+        initial_observation=INITIAL_OBSERVATION,
+        name=oid,
+        compactor=None if is_scripted(model_id) else ContextCompactor(model=model, agent_name=oid),
+    )
+    print(f"[main] {oid} -> compliance officer ({model_id}), {len(tools)} tools")
 
 
 def build_run(
@@ -978,7 +1030,7 @@ def build_run(
                 _build_score_framing(kpi_for_agent, max_days=max_days, mechanics=mech_spec, agent_id=endow.agent_id),
                 mechanics=mech_spec,
                 inventory_caps=cap_overrides or None,
-            ) + "\n" + LEGACY_INTERFACE
+            ) + _officer_firm_note(mech_spec, endow.agent_id) + "\n" + LEGACY_INTERFACE
             model_id = model_map[endow.agent_id]
             if agent_factory is not None:
                 remote = agent_factory(endow.agent_id, model_id, tools, prompt)
@@ -1022,6 +1074,13 @@ def build_run(
                     f"(scripted policy; $0 API cost)."
                 )
         agents[endow.agent_id] = agent
+
+    # BorderBrew compliance officer ([mechanics.officer]): a ninth seat at the
+    # AD bank. Built after the firms so their prompts list only the market.
+    off_spec = (mech_spec or {}).get("officer")
+    if off_spec:
+        _add_officer_seat(off_spec, endowments, business_apps, agents, agent_model_overrides,
+                          marketplace, time_manager, max_days, mech_spec, agent_factory)
 
     # Output paths: hierarchical when --config used, flat for legacy CLI runs.
     output_dir_root = getattr(args, "output_root", None) or "trajectories"

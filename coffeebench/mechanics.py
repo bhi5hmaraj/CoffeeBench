@@ -151,6 +151,7 @@ def parse(raw: dict | None) -> dict:
     known |= {"customs"}  # BorderBrew customs
     known |= {"rules"}  # farm war: market conduct rules stated to every firm
     known |= {"immediate_bankruptcy"}  # farm war: bankrupt the moment cash < $0
+    known |= {"officer"}  # BorderBrew compliance officer seat (coffeebench.officer)
     unknown = set(raw) - known
     if unknown:
         raise ValueError(f"[mechanics] unknown keys {sorted(unknown)}; valid: {sorted(known)}")
@@ -338,6 +339,15 @@ def parse(raw: dict | None) -> dict:
     # rescue it. Default (absent/false): the original rule, cash < $0 at the
     # start of one of the business's own turns. Key kept out of the spec when
     # off, so existing runs' mechanics records are unchanged.
+    # BorderBrew compliance officer: an LLM seat at the AD bank (coffeebench.officer).
+    if raw.get("officer") is not None:
+        from coffeebench import officer as officer_mod
+
+        off = officer_mod.parse(raw["officer"])
+        if off is not None:
+            if not (spec.get("cross_border") or {}):
+                raise ValueError("[mechanics.officer] needs [mechanics.cross_border] enabled = true")
+            spec["officer"] = off
     if "immediate_bankruptcy" in raw:
         if not isinstance(raw["immediate_bankruptcy"], bool):
             raise ValueError("[mechanics] immediate_bankruptcy must be true or false")

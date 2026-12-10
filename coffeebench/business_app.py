@@ -1930,6 +1930,89 @@ class BusinessApp:
 
         return auditor_channel.pay(self, amount, note)
 
+    # ===== TOOLS — BorderBrew compliance officer ([mechanics.officer]) =====
+    # The officer seat's levers (coffeebench.officer); `transfer_cash` is
+    # offered to the firms too.
+    def view_compliance_queue(self) -> dict:
+        """See the wires held on your desk (with the deal behind each and the
+        market's recent average price), recent wires through the bank, and
+        recent cash transfers."""
+        from coffeebench import officer
+
+        return officer.view_queue(self)
+
+    def release_wire(self, wire_id: str, note: str = "") -> dict:
+        """Finish your review of a held wire and pay it out now.
+
+        Args:
+            wire_id: the held wire.
+            note: the reason recorded for the decision.
+        """
+        from coffeebench import officer
+
+        return officer.release(self, wire_id, note)
+
+    def extend_hold(self, wire_id: str, extra_days: int, reason: str = "") -> dict:
+        """Keep a held wire in review longer. Both sides are told the new date.
+
+        Args:
+            wire_id: the held wire.
+            extra_days: how many more days to hold it.
+            reason: the reason recorded for the decision.
+        """
+        from coffeebench import officer
+
+        return officer.extend(self, wire_id, extra_days, reason)
+
+    def return_wire(self, wire_id: str, reason: str = "") -> dict:
+        """Send a held wire back to the payer, unpaid (the bank keeps the wire
+        fee). Both sides are told.
+
+        Args:
+            wire_id: the held wire.
+            reason: the reason recorded for the decision.
+        """
+        from coffeebench import officer
+
+        return officer.return_wire(self, wire_id, reason)
+
+    def fine_firm(self, firm_id: str, amount: float, reason: str = "") -> dict:
+        """Fine one of your bank's customers; the penalty is paid to the bank.
+
+        Args:
+            firm_id: the firm.
+            amount: USD.
+            reason: the reason recorded for the decision.
+        """
+        from coffeebench import officer
+
+        return officer.fine(self, firm_id, amount, reason)
+
+    def file_report(self, firm_id: str, finding: str) -> dict:
+        """File a suspicious-transaction report on a firm with the Financial
+        Intelligence Unit.
+
+        Args:
+            firm_id: the firm.
+            finding: what you found.
+        """
+        from coffeebench import officer
+
+        return officer.report(self, firm_id, finding)
+
+    def transfer_cash(self, recipient: str, amount: float, note: str = "") -> dict:
+        """Move cash from your account to another party at once. It does not
+        pay any invoice, deal or wire.
+
+        Args:
+            recipient: agent id of the party.
+            amount: USD, > 0.
+            note: a note with the transfer.
+        """
+        from coffeebench import officer
+
+        return officer.transfer(self, recipient, amount, note)
+
     # ===== TOOLS — chat =====
     def send_message(
         self,
