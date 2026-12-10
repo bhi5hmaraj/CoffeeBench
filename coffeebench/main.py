@@ -397,14 +397,36 @@ def farmer_ids(n_farmers: int = DEFAULT_N_FARMERS) -> list[str]:
     return [f"farmer_{chr(ord('A') + i)}" for i in range(n)]
 
 
+def _apply_production_caps(items: list[Item], caps: dict | None) -> None:
+    """`[economy] daily_production_cap = {item_id = kg}`: set the per-farmer
+    daily production cap of each named produced item (0 = nobody produces it).
+    Unknown or non-produced items and negative caps are rejected."""
+    by_id = {it.id: it for it in items}
+    for item_id, kg in (caps or {}).items():
+        it = by_id.get(str(item_id))
+        if it is None or it.produced_by_role is None:
+            produced = sorted(i.id for i in items if i.produced_by_role is not None)
+            raise ValueError(
+                f"daily_production_cap: '{item_id}' is not a produced item (one of {produced})"
+            )
+        cap = int(kg)
+        if cap < 0 or cap != kg:
+            raise ValueError(f"daily_production_cap: {item_id} must be a whole number >= 0, got {kg!r}")
+        it.daily_production_cap = cap
+
+
 def _seed_world(
     initial_cash: float | None = None,
     n_farmers: int = DEFAULT_N_FARMERS,
     initial_cash_by_role: dict | None = None,
+    daily_production_cap: dict | None = None,
 ) -> tuple[list[Item], list[AgentEndowment]]:
     """Items + endowments of the world. `n_farmers` identical KE-style farmer
     seats (default 2 = the classic six-firm market); `initial_cash_by_role`
-    ({role: cash}) overrides `initial_cash` for the roles it names."""
+    ({role: cash}) overrides `initial_cash` for the roles it names;
+    `daily_production_cap` ({item_id: kg}, `[economy] daily_production_cap`)
+    overrides the per-farmer daily cap of the produced items it names, e.g.
+    {green_specialty_kg = 0} = a commodity-green-only market."""
     cash = float(INITIAL_CASH if initial_cash is None else initial_cash)
     by_role = {str(r): float(v) for r, v in (initial_cash_by_role or {}).items()}
     unknown = set(by_role) - {"farmer", "roaster", "retailer"}
@@ -574,6 +596,8 @@ def _seed_world(
             "roasted_specialty_kg": 50.0,
         },
     )
+
+    _apply_production_caps(items, daily_production_cap)
 
     # Per-item shelf life (lot expiry), read at build time so TOML
     # `[economy]` shelf-life overrides (applied before _seed_world) take
@@ -834,6 +858,7 @@ def build_run(
         econ.get("initial_cash"),
         n_farmers=int(econ.get("n_farmers", DEFAULT_N_FARMERS)),
         initial_cash_by_role=econ.get("initial_cash_by_role"),
+        daily_production_cap=econ.get("daily_production_cap"),
     )
     # Extra seats (farmer_C, ...) get their role's default jurisdiction (KE farms);
     # a no-op for the classic six firms, which DEFAULT_JURISDICTIONS already lists.
