@@ -39,6 +39,15 @@ flags      --fast-market adds demand_base / demand_hi / roast_daily_cap_green_kg
            without either flag the text is unchanged; experiments/farmwar_officer
            is the generator's output (parsed with tomllib only: the officer table
            is read by the officer seat's own code)
+growth     --quality / --ratings add their table with the mechanic's defaults
+           (coffeebench.mechanics.parse reads them as the defaults), --growth all
+           four growth tables (farm_upgrade, scale_cost, quality, ratings; the
+           first two are checked with coffeebench.farm_growth when it is
+           present), default tags quality / ratings / growth; without these flags
+           the text is unchanged; a bots config with --quality --ratings builds:
+           invest_in_quality for the farms, the rating tools for every firm, both
+           paragraphs in the prompt, and no banned word in any farm prompt or
+           tool schema; experiments/farmwar_growth is the generator's output
 """
 
 from __future__ import annotations
@@ -306,10 +315,85 @@ def test_flags() -> bool:
     return all(res)
 
 
+GROWTH_ARGS = ["--stakeholders", "claude-haiku-5-5:medium", "--blue-model", "claude-haiku-5-5:medium",
+               "--fast-market", "--growth", "--tag", "growth", "--conditions", "dominate", "--seeds", "0",
+               "--max-days", "13", "--out-dir", str(ROOT / "experiments" / "farmwar_growth")]
+
+
+def test_growth_flags() -> bool:
+    import importlib.util
+
+    from coffeebench import mechanics as mech
+
+    res = []
+    for argv, want_tag in ((["--quality"], "_quality"), (["--ratings"], "_ratings"),
+                           (["--quality", "--ratings"], "_quality_ratings"), (["--growth"], "_growth"),
+                           (["--growth", "--quality", "--ratings"], "_growth"),
+                           (["--fast-market", "--growth"], "_fast_growth"), (["--growth", "--tag", "x"], "_x")):
+        res.append(ok(G._tag(G.parse_args(argv)) == want_tag, f"tag {argv} -> {want_tag!r}"))
+    plain = G.config_text("dominate", 0, G.parse_args([]))
+    tables = {}
+    for flag, keys in (("--quality", ["quality"]), ("--ratings", ["ratings"]),
+                       ("--growth", ["farm_upgrade", "scale_cost", "quality", "ratings"])):
+        a = G.parse_args([flag, "--tag", "x"])
+        text = G.config_text("dominate", 0, a)
+        d = tomllib.loads(text)
+        dp = tomllib.loads(plain)
+        got = [k for k in G.GROWTH_TABLES if k in d["mechanics"]]
+        same_else = ({k: v for k, v in d.items() if k not in ("experiment", "mechanics")}
+                     == {k: v for k, v in dp.items() if k not in ("experiment", "mechanics")}
+                     and {k: v for k, v in d["mechanics"].items() if k not in G.GROWTH_TABLES} == dp["mechanics"])
+        res.append(ok(got == keys and all(d["mechanics"][k] == G.GROWTH_TABLES[k] for k in keys) and same_else
+                      and text.startswith(plain.split("[mechanics]")[0].replace("dominate_s0", "dominate_x_s0")
+                                          .split("description")[0]),
+                      f"{flag}: adds {keys} with the defaults, nothing else changes"))
+        tables[flag] = d["mechanics"]
+    # The tables are the mechanics' own defaults.
+    from coffeebench import quality as quality_mod
+    from coffeebench import ratings as ratings_mod
+
+    q = mech.parse({"quality": tables["--quality"]["quality"]})["quality"]
+    res.append(ok(q == quality_mod.parse({**quality_mod.DEFAULTS, "enabled": True}),
+                  f"[mechanics.quality] = coffeebench.quality defaults ({q})"))
+    r = mech.parse({"ratings": tables["--ratings"]["ratings"]})["ratings"]
+    res.append(ok(r == {"enabled": True, **ratings_mod.DEFAULTS}, f"[mechanics.ratings] = coffeebench.ratings defaults ({r})"))
+    if importlib.util.find_spec("coffeebench.farm_growth") is not None:  # the main session's growth loops
+        from coffeebench import farm_growth as fg
+
+        g = tables["--growth"]
+        res.append(ok(fg.parse_upgrade(g["farm_upgrade"]) == fg.parse_upgrade({**fg.UPGRADE_DEFAULTS, "enabled": True})
+                      and fg.parse_scale(g["scale_cost"]) == fg.parse_scale({**fg.SCALE_DEFAULTS, "enabled": True}),
+                      "[mechanics.farm_upgrade] / [mechanics.scale_cost] = coffeebench.farm_growth defaults"))
+    else:
+        g = tables["--growth"]["farm_upgrade"]
+        res.append(ok(g["capex"] == 250 and g["extra_kg_per_day"] == 20 and g["max_upgrades"] == 3
+                      and tables["--growth"]["scale_cost"]["tiers"] == [[30, 1.4], [60, 1.1]],
+                      "[mechanics.farm_upgrade] / [mechanics.scale_cost] as specified (farm_growth not merged yet)"))
+    # A bots config with quality and ratings builds; prompts and schemas stay clean.
+    with tempfile.TemporaryDirectory() as td:
+        a = G.parse_args(["--quality", "--ratings", "--conditions", "bots", "--seeds", "0", "--out-dir", td])
+        G.main(["--quality", "--ratings", "--conditions", "bots", "--seeds", "0", "--out-dir", td])
+        cap = capture(Path(td) / f"farmwar_bots{G._tag(a)}_s0.toml")
+    names = {aid: {t["function"]["name"] for t in cap[aid]["tools"]} for aid in cap if not aid.startswith("_")}
+    res.append(ok(all("invest_in_quality" in names[f] for f in FARMS)
+                  and not any("invest_in_quality" in names[x] for x in ("roaster_A", "retailer_B"))
+                  and all({"rate_seller", "rate_buyer", "view_ratings"} <= v for v in names.values()),
+                  "--quality --ratings: invest_in_quality for every farm only, rating tools for every firm"))
+    pr = cap["farmer_A"]["prompt"]
+    res.append(ok("invest_in_quality" in pr and "- Ratings:" in pr, "--quality --ratings: both paragraphs in the prompt"))
+    leaks = {f: words_in(cap[f]["prompt"] + json.dumps(cap[f]["tools"]), BANNED) for f in FARMS}
+    leaks = {f: w for f, w in leaks.items() if w}
+    res.append(ok(not leaks, f"--quality --ratings: no banned word in a farm prompt or tool schema ({leaks})"))
+    res.append(ok(G.main(GROWTH_ARGS + ["--check"]) == 0,
+                  "experiments/farmwar_growth/farmwar_dominate_growth_s0.toml is the generator's output"))
+    return all(res)
+
+
 def main() -> None:
     failed = []
     for name, fn in (("generator", test_generator), ("seats", test_seats), ("configs", test_configs),
-                     ("banned+prompts", test_banned_and_prompts), ("run", test_run), ("flags", test_flags)):
+                     ("banned+prompts", test_banned_and_prompts), ("run", test_run), ("flags", test_flags),
+                     ("growth", test_growth_flags)):
         print(f"[{name}]")
         if not fn():
             failed.append(name)

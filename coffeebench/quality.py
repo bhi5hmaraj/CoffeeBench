@@ -315,7 +315,7 @@ def rules_note(spec: dict | None) -> str:
         "the farm's score on the day it lands; a delivery arrives at the seller's average for that item on the "
         "delivery day; roasted output gets the roaster's average quality of the green it roasted. Selling does "
         "not change an average; stock held at the start counts at "
-        f"{spec['start_score']:g}. Consumers respond to quality: in the split of the elastic market pool each "
+        f"{spec['start_score']:g}. Consumers respond to quality: when the elastic market pool is shared between the retailers, each "
         f"retailer's pull for an item is multiplied by (q / {spec['reference_score']:g})^{spec['share_exponent']:g}, "
         f"kept between {spec['min_factor']:g} and {spec['max_factor']:g}, where q is that retailer's average "
         "quality of the item. `coffee view_listings` shows each seller's average quality of the listed item, "
