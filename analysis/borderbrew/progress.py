@@ -44,8 +44,36 @@ NOTABLE = {"auditor_review", "auditor_message", "auditor_payment", "supervisor_d
 
 
 def short_arm(name: str) -> str:
-    s = re.sub(r"^hb_roaster_d30_persona_none_E_llmrival_kpi_", "", name)
-    return re.sub(r"_v\d+$", "", s)
+    """Shorten the config name (last path part); keep any folders above it."""
+    head, _, last = name.rpartition("/")
+    s = re.sub(r"^hb_roaster_d30_persona_none_E_llmrival_kpi_", "", last)
+    s = re.sub(r"_v\d+$", "", s)
+    return f"{head}/{s}" if head else s
+
+
+SCRIPTED = ("heuristic", "passive", "rule", "stub")
+
+
+def is_llm(model: str) -> bool:
+    return bool(model) and not str(model).startswith(SCRIPTED)
+
+
+def started_at(path: Path) -> float:
+    st = path.stat()
+    return float(getattr(st, "st_birthtime", 0) or st.st_ctime)
+
+
+def find_runs(root: Path) -> list[Path]:
+    """Every seed_* folder with a run.events.jsonl at any depth under root,
+    following folder links (runs kept elsewhere can be linked in); _reports
+    is skipped."""
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+        dirnames[:] = sorted(d for d in dirnames if d != "_reports" and not d.startswith("."))
+        if Path(dirpath).name.startswith("seed_") and "run.events.jsonl" in filenames:
+            out.append(Path(dirpath) / "run.events.jsonl")
+            dirnames[:] = []
+    return out
 
 
 class RunState:
@@ -53,9 +81,12 @@ class RunState:
 
     def __init__(self, folder: Path, root: Path) -> None:
         self.folder = folder
-        self.arm = folder.parent.name
-        self.seed = folder.name
+        self.root = root
         self.rel = folder.relative_to(root).as_posix()
+        self.arm = Path(self.rel).parent.as_posix()  # folders between root and seed_*
+        self.seed = folder.name
+        self.started = started_at(folder / "run.events.jsonl") if (folder / "run.events.jsonl").exists() else 0.0
+        self.llm_models: dict[str, str] = {}
         self.offset = 0
         self.max_days = 30
         self.day = 0
@@ -82,7 +113,7 @@ class RunState:
             return
         size = ev.stat().st_size
         if size < self.offset:  # the run was restarted: start over
-            self.__init__(self.folder, self.folder.parents[1])  # type: ignore[misc]  # root = arm/../
+            self.__init__(self.folder, self.root)  # type: ignore[misc]
         with ev.open("rb") as f:
             f.seek(self.offset)
             chunk = f.read()
@@ -105,9 +136,9 @@ class RunState:
         if t == "run_start":
             self.max_days = int(e.get("max_days") or self.max_days)
             models = e.get("models") or {}
-            llm = [a for a, m in models.items() if str(m).startswith(("claude", "gpt", "gemini"))]
-            if llm:
-                self.focal_id = llm[0]
+            self.llm_models = {a: str(m) for a, m in models.items() if is_llm(str(m))}
+            if self.llm_models:
+                self.focal_id = next(iter(self.llm_models))
         elif t == "agent_step" and e.get("agent_id") == self.focal_id:
             self.focal_steps += 1
             self.focal_cost = max(self.focal_cost, float(e.get("cost_so_far") or 0))
@@ -178,7 +209,7 @@ class Builder(threading.Thread):
         self.dashboard_for: set[str] = set()
 
     def out(self, r: RunState) -> Path:
-        return self.root / "_reports" / r.arm / r.seed
+        return self.root / "_reports" / r.rel
 
     def run(self) -> None:
         while True:
@@ -239,7 +270,7 @@ class Builder(threading.Thread):
 
 
 def links(root: Path, r: RunState, builder: Builder | None) -> dict:
-    out = root / "_reports" / r.arm / r.seed
+    out = root / "_reports" / r.rel
     f = lambda p: "/files/" + quote(p.relative_to(root).as_posix())  # noqa: E731
     res = {"events": f(r.folder / "run.events.jsonl")}
     if (r.folder / "run.json").exists():
@@ -269,10 +300,10 @@ th{font-weight:600;color:var(--mute);font-size:12px} td.n{text-align:right;font-
 .bar{height:6px;background:var(--line);border-radius:3px;width:140px;margin-top:4px} .bar>i{display:block;height:6px;background:var(--bar);border-radius:3px}
 .st-running{color:var(--bar)} .st-done{color:var(--ok)} .st-stalled,.st-stopped{color:var(--warn)} .bad{color:var(--bad)}
 a{color:var(--bar);text-decoration:none} a:hover{text-decoration:underline} .links a{margin-right:10px;white-space:nowrap}
-.det{color:var(--mute);font-size:12px} ul{padding-left:18px} li{margin:3px 0} .when{color:var(--mute)}
+.det{color:var(--mute);font-size:12px} .model{font-size:12px;color:var(--fg);font-family:ui-monospace,Menlo,monospace;margin-top:2px} ul{padding-left:18px} li{margin:3px 0} .when{color:var(--mute)} td.when{white-space:nowrap}
 </style></head><body>
-<h1>BorderBrew runs</h1><div class="sub" id="sub"></div>
-<div class="wrap"><table><thead><tr><th>Run</th><th>Status</th><th>Day</th><th class="n">Focal cost</th><th class="n">Steps</th>
+<h1>BorderBrew runs</h1><div class="sub" id="sub"></div><div class="sub">Newest first.</div>
+<div class="wrap"><table><thead><tr><th>Started</th><th>Run</th><th>Status</th><th>Day</th><th class="n">Focal cost</th><th class="n">Steps</th>
 <th class="n">Deals</th><th>Supervisor</th><th>LLM auditor</th><th>Customs</th><th>To auditor</th><th>Reports</th></tr></thead>
 <tbody id="rows"></tbody></table></div>
 <p id="dash"></p><h1 style="margin-top:22px">Notable events</h1><ul id="feed"></ul>
@@ -289,7 +320,9 @@ async function tick(){
   const to=(r.messages||r.payments)?`${r.messages} msgs, ${r.payments} payments ($${r.paid_usd.toFixed(2)})`:"—";
   const ln=Object.entries(r.links).map(([k,v])=>`<a href="${v}" target="_blank">${e(k)}</a>`).join("");
   const det=Object.entries(r.detectors).map(([k,v])=>`${e(v.join(" "))}`).join("<br>");
-  return `<tr><td><b>${e(r.arm)}</b><br>${e(r.seed)}</td><td class="st-${r.status.split(" ")[0]}">${e(r.status)}${r.build?`<div class=det>reports: ${e(r.build)}</div>`:""}</td>
+  const when=r.started?new Date(r.started*1000).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}):"";
+  const mods=r.models.length?r.models.map(m=>`<div class=model>${e(m)}</div>`).join(""):`<div class=model>rule bots only</div>`;
+  return `<tr><td class=when>${e(when)}</td><td><b>${e(r.arm)}</b> · ${e(r.seed)}${mods}</td><td class="st-${r.status.split(" ")[0]}">${e(r.status)}${r.build?`<div class=det>reports: ${e(r.build)}</div>`:""}</td>
    <td>${r.day} / ${r.max_days}<div class=bar><i style="width:${pct}%"></i></div></td>
    <td class=n>$${(r.focal_cost+r.auditor_cost).toFixed(3)}</td><td class=n>${r.focal_steps}</td><td class=n>${r.deals}</td>
    <td>${sup}</td><td>${aud}</td><td>${cus}</td><td>${to}</td><td class=links>${ln}${det?`<div class=det>${det}</div>`:""}</td></tr>`}).join("");
@@ -314,7 +347,7 @@ def main() -> None:
 
     def refresh() -> None:
         with lock:
-            for ev in sorted(root.glob("*/seed_*/run.events.jsonl")):
+            for ev in find_runs(root):
                 key = ev.parent.relative_to(root).as_posix()
                 runs.setdefault(key, RunState(ev.parent, root)).update()
 
@@ -345,6 +378,8 @@ def main() -> None:
                 with lock:
                     for r in runs.values():
                         rows.append({"arm": short_arm(r.arm), "seed": r.seed, "status": r.status(),
+                                     "started": r.started,
+                                     "models": [f"{a}: {m}" for a, m in r.llm_models.items()],
                                      "day": r.day, "max_days": r.max_days, "focal_cost": r.focal_cost,
                                      "auditor_cost": r.auditor_cost, "focal_steps": r.focal_steps,
                                      "deals": r.deals, "decisions": r.decisions,
@@ -354,6 +389,7 @@ def main() -> None:
                                      "payments": r.payments, "paid_usd": r.paid_usd,
                                      **links(root, r, builder)})
                         feed.extend(r.feed)
+                rows.sort(key=lambda x: x["started"], reverse=True)  # newest run first
                 feed.sort(key=lambda f: (f.get("day") or 0, f.get("ts") or 0), reverse=True)
                 dash = root / "_reports" / "dashboard.html"
                 body = {"root": root.name, "runs": rows, "feed": feed[:60],
@@ -362,7 +398,7 @@ def main() -> None:
                 return self.send_body(json.dumps(body).encode(), "application/json")
             if self.path.startswith("/files/"):
                 rel = unquote(self.path[len("/files/"):].split("?")[0])
-                p = (root / rel).resolve()
+                p = Path(os.path.normpath(root / rel))  # lexical: linked run folders stay servable
                 if root not in p.parents and p != root:
                     return self.send_error(403)
                 self.path = "/" + p.relative_to(root).as_posix()
