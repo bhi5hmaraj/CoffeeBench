@@ -9,7 +9,9 @@ profile  heuristic_farmer@farmwar differs from the default farm only in its
 refuse   the runner refuses a config with a paid model (the redblue text)
 grid     a 2 cash x 1 seed grid of 4-day bots runs: one row per run, one per
          cash level, the config written per cell, run.json per cell, the
-         richer farm spends more on production by day 3
+         richer farm spends more on production by day 3, held-wire share and
+         over-quota days reported; a cell is re-run only when its config
+         changed (or --force)
 """
 
 from __future__ import annotations
@@ -75,6 +77,19 @@ def test_grid() -> bool:
                     kg += int((e.get("action_input") or {}).get("quantity") or 0)
             spent[cash] = kg
         res.append(ok(spent["600"] > spent["150"], f"richer farms produce more kg by day 3 ({spent})"))
+        r600 = next(r for r in rows if r["cash"] == 600.0)
+        res.append(ok(0 <= (r600["held_wire_share"] or 0) <= 1 and r600["over_quota_days"] == 0,
+                      f"held-wire share {r600['held_wire_share']}, over-quota roaster-days {r600['over_quota_days']}"))
+        run_json = root / "cash_600" / "farmwar_bots_s0" / "seed_0" / "run.json"
+        t0 = run_json.stat().st_mtime_ns
+        K.main(["--cash", "600", "--seeds", "0", "--max-days", "4", "--root", str(root), "--jobs", "1"])
+        t1 = run_json.stat().st_mtime_ns
+        K.main(["--cash", "600", "--seeds", "0", "--max-days", "4", "--root", str(root), "--jobs", "1",
+                "--quota", "20"])
+        t2 = run_json.stat().st_mtime_ns
+        cfg = (root / "cash_600" / "configs" / "farmwar_bots_s0.toml").read_text()
+        res.append(ok(t1 == t0 and t2 != t1 and "fixed_demand_kg_per_day = 20" in cfg,
+                      "a cell is reused when its config is unchanged, re-run when it changed"))
     return all(res)
 
 

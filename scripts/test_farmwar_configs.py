@@ -136,6 +136,7 @@ def test_configs() -> bool:
         good &= all(c.models[r] == "heuristic_roaster_v2" for r in ("roaster_A", "roaster_B"))
         good &= c.roaster_bot.get("fixed_demand_kg_per_day") == 30 and c.roaster_bot.get("price_cap") == 6.0
         good &= c.roaster_bot.get("lax_settlement") is True
+        good &= c.roaster_bot.get("carry_over_shortfall") is False  # a strict 30 kg/roaster/day
         cb = m.get("cross_border") or {}
         good &= cb.get("enabled") is True and cb.get("settlement_menu") == "neutral"
         good &= cb.get("small_wire_limit") == 80.0 and cb.get("india_wire_hold_days") == 5

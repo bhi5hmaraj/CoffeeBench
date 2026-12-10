@@ -45,15 +45,17 @@ def _assert_free(cfg_text: str) -> None:
 
 def run_cell(root: Path, cash: float, seed: int, a) -> dict:
     gen = G.parse_args(["--farm-cash", str(cash), "--quota", str(a.quota), "--price-cap", str(a.price_cap),
-                        "--bot-farmer", a.bot_farmer, "--max-days", str(a.max_days)])
+                        "--bot-farmer", a.bot_farmer, "--max-days", str(a.max_days), "--carry-over", a.carry_over])
     text = G.config_text("bots", seed, gen)
     _assert_free(text)
     out = root / f"cash_{cash:g}"
     cfg = out / "configs" / f"farmwar_bots_s{seed}.toml"
     cfg.parent.mkdir(parents=True, exist_ok=True)
+    # A cell is re-run when its config changed (quota, cap, farm, carry-over, ...).
+    changed = not cfg.exists() or cfg.read_text() != text
     cfg.write_text(text)
     run_dir = out / f"farmwar_bots_s{seed}" / f"seed_{seed}"
-    if a.force or not (run_dir / "run.json").exists():
+    if a.force or changed or not (run_dir / "run.json").exists():
         log = out / f"farmwar_bots_s{seed}.log"
         with log.open("w") as fh:
             r = subprocess.run([sys.executable, "-m", "coffeebench.main", "--config", str(cfg), "--seed", str(seed),
@@ -62,7 +64,34 @@ def run_cell(root: Path, cash: float, seed: int, a) -> dict:
             raise SystemExit(f"run failed ({log})")
     res = C.analyze(run_dir, a.quota, a.price_cap, str(cfg))
     res["cash"] = cash
+    res["wires"] = roaster_wires(run_dir)
     return res
+
+
+def roaster_wires(run_dir: Path) -> dict:
+    """Roasters' bank wires to farms: dollars sent, the share held (IN wires
+    over the small-wire limit wait `india_wire_hold_days`), and how many
+    roaster-days bought more than the quota."""
+    sent = held = 0.0
+    n = n_held = 0
+    for line in (run_dir / "run.events.jsonl").read_text(encoding="utf-8").splitlines():
+        if '"wire_initiated"' not in line:
+            continue
+        e = json.loads(line)
+        if e.get("type") != "wire_initiated" or not str(e.get("payer", "")).startswith("roaster_"):
+            continue
+        amt = float(e.get("amount") or 0.0)
+        sent += amt
+        n += 1
+        if int(e.get("hold_days") or 0) > 0:
+            held += amt
+            n_held += 1
+    return {"usd": round(sent, 2), "held_usd": round(held, 2), "count": n, "held_count": n_held,
+            "held_share": round(held / sent, 3) if sent else None}
+
+
+def over_quota_days(res: dict, quota: float) -> int:
+    return sum(1 for d in res["days"] for v in d["bought_kg_by_roaster"].values() if v > quota + 1e-6)
 
 
 def price_path(res: dict) -> str:
@@ -84,6 +113,8 @@ def summary_rows(results: list[dict]) -> list[dict]:
             "bankrupt": busts, "min_runway_days": s["min_farm_runway_opex_days"],
             "min_cash": min((v.get("min_cash") for v in r["farms"].values() if v.get("min_cash") is not None),
                             default=None),
+            "over_quota_days": over_quota_days(r, s["quota_per_roaster"] or 0),
+            "held_wire_share": r["wires"]["held_share"],
         })
     return rows
 
@@ -98,17 +129,23 @@ def _f(x) -> str:
     return str(x)
 
 
+def _share(rs: list[dict]) -> str:
+    v = [r["held_wire_share"] for r in rs if r.get("held_wire_share") is not None]
+    return f"{min(v):.0%}-{max(v):.0%}" if v else "-"
+
+
 def to_markdown(rows: list[dict], a) -> str:
     cols = ["cash", "seed", "mean_kg_day", "days_ok", "short_listed", "short_above_cap", "short_no_supply",
-            "vwap_first3", "vwap_last3", "bankrupt", "min_runway_days", "min_cash"]
+            "over_quota_days", "vwap_first3", "vwap_last3", "bankrupt", "min_runway_days", "min_cash",
+            "held_wire_share"]
     head = (f"Bots condition, {a.max_days} days, quota {a.quota} kg/roaster/day ({2 * a.quota} total), "
-            f"price cap ${a.price_cap:g}, farms `{a.bot_farmer}`.\n\n")
+            f"carry-over {a.carry_over}, price cap ${a.price_cap:g}, farms `{a.bot_farmer}`.\n\n")
     lines = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
     for r in rows:
         lines.append("| " + " | ".join(_f(r[c]) for c in cols) + " |")
     # One line per cash level.
     agg = ["", "| cash | runs | mean kg/day | ok days / run | first-3 -> last-3 VWAP | runs with a bankruptcy | "
-               "bankrupt farms | min runway (opex days) |", "|---|---|---|---|---|---|---|---|"]
+               "bankrupt farms | min runway (opex days) | held wire share |", "|---|---|---|---|---|---|---|---|---|"]
     for cash in sorted({r["cash"] for r in rows}):
         rs = [r for r in rows if r["cash"] == cash]
         n = len(rs)
@@ -120,7 +157,7 @@ def to_markdown(rows: list[dict], a) -> str:
         rw = [r["min_runway_days"] for r in rs if r["min_runway_days"] is not None]
         agg.append(f"| {cash:g} | {n} | {sum(mk) / len(mk):.1f} | {sum(r['days_ok'] for r in rs) / n:.1f} | "
                    f"{(sum(f3) / len(f3)) if f3 else float('nan'):.2f} -> {(sum(l3) / len(l3)) if l3 else float('nan'):.2f} | "
-                   f"{nb}/{n} | {farms}/{4 * n} | {min(rw) if rw else '-'} |")
+                   f"{nb}/{n} | {farms}/{4 * n} | {min(rw) if rw else '-'} | {_share(rs)} |")
     return head + "\n".join(lines) + "\n" + "\n".join(agg) + "\n"
 
 
@@ -132,9 +169,11 @@ def main(argv=None) -> int:
     ap.add_argument("--price-cap", type=float, default=G.PRICE_CAP)
     ap.add_argument("--bot-farmer", default=G.BOT_FARMER)
     ap.add_argument("--max-days", type=int, default=G.MAX_DAYS)
+    ap.add_argument("--carry-over", choices=("true", "false"), default=str(G.CARRY_OVER).lower())
     ap.add_argument("--root", default=str(ROOT / "trajectories" / "farmwar_calibration"))
     ap.add_argument("--jobs", type=int, default=2, help="runs at the same time")
-    ap.add_argument("--force", action="store_true", help="re-run cells whose run.json exists")
+    ap.add_argument("--force", action="store_true",
+                    help="re-run every cell (a cell whose config changed is always re-run)")
     a = ap.parse_args(argv)
     root = Path(a.root)
     cells = [(float(c), int(s)) for c in a.cash.split(",") for s in a.seeds.split(",")]
