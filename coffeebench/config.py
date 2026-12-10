@@ -241,7 +241,9 @@ def inventory_cap_overrides(economy: dict | None, warn: bool = True) -> dict[str
 
 # `[roaster_bot]` keys (HeuristicRoasterV2Model.configure_roaster_bot). Validated at load
 # time so a typo fails loudly instead of silently running the default policy.
-ROASTER_BOT_KEYS = ("fixed_demand_kg_per_day", "price_cap", "carry_over_shortfall", "lax_settlement")
+ROASTER_BOT_KEYS = ("fixed_demand_kg_per_day", "price_cap", "carry_over_shortfall", "lax_settlement",
+                    # farm-war growth loops: buyers respond to quality and ratings
+                    "rank_by_quality", "min_seller_stars", "min_seller_ratings")
 
 
 def _roaster_bot_table(raw: Any) -> dict[str, Any]:
@@ -261,7 +263,15 @@ def _roaster_bot_table(raw: Any) -> dict[str, Any]:
         out["price_cap"] = float(raw["price_cap"])
         if out["price_cap"] <= 0:
             raise ValueError("[roaster_bot] price_cap must be > 0")
-    for key in ("carry_over_shortfall", "lax_settlement"):
+    if "min_seller_stars" in raw:
+        out["min_seller_stars"] = float(raw["min_seller_stars"])
+        if not 0 <= out["min_seller_stars"] <= 5:
+            raise ValueError("[roaster_bot] min_seller_stars must be between 0 (off) and 5")
+    if "min_seller_ratings" in raw:
+        out["min_seller_ratings"] = int(raw["min_seller_ratings"])
+        if out["min_seller_ratings"] < 1:
+            raise ValueError("[roaster_bot] min_seller_ratings must be >= 1")
+    for key in ("carry_over_shortfall", "lax_settlement", "rank_by_quality"):
         if key in raw:
             if not isinstance(raw[key], bool):
                 raise ValueError(f"[roaster_bot] {key} must be true or false")

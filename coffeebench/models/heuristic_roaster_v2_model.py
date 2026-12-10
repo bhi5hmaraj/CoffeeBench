@@ -132,6 +132,17 @@ Optional modes (TOML `[roaster_bot]`, applied by main.build_run through
            wake notice at once and from the morning dashboard otherwise, and
            wires only what is left unsettled. It never proposes or mentions a
            settlement itself.
+  quality  `rank_by_quality = true` (farm-war growth loop; needs
+           `[mechanics.quality]`): green listings are ranked by asking price
+           divided by the seller's quality factor, (q / 70) ** 2 clipped to
+           [0.5, 2.0], where q is the listing's `seller_avg_quality` (the
+           consumers' share factor; a row without it counts as 1.0). The price
+           cap and the bid price stay the asking price.
+  ratings  `min_seller_stars = N` (> 0; farm-war growth loop; needs
+           `[mechanics.ratings]`): a green listing whose seller has at least
+           `min_seller_ratings` (default 1) ratings as a seller averaging
+           under N stars (the listing's `seller_rating`) is skipped.
+  Both apply to fixed-demand bids and to normal procurement.
 """
 
 from __future__ import annotations
@@ -180,6 +191,10 @@ FD_IDLE_POLLS = 1  # extra looks with nothing pending and nothing to bid on befo
 FD_WATCH_MIN_ACTIONS = 3  # a look that leads to a bid takes view_offers + view_listings + make_offer
 FD_LIVE_STATUSES = ("pending", "accepted", "under_review")
 FD_PHASES = ("fd_bids", "fd_buy", "fd_place", "fd_watch", "fd_review", "fd_final")
+# `rank_by_quality`: the consumers' quality share factor (coffeebench.quality defaults).
+QUALITY_REFERENCE = 70.0
+QUALITY_EXPONENT = 2.0
+QUALITY_FACTOR_CLIP = (0.5, 2.0)
 
 
 # --- pure decision functions (unit-tested in scripts/test_heuristic_roaster_v2.py)
@@ -257,13 +272,44 @@ def anchor_price(cost: float, own_last: float | None = None, consumer_avg: float
     return round(p, 2)
 
 
+def quality_factor(row: dict) -> float:
+    """`rank_by_quality`: (seller_avg_quality / 70) ** 2 clipped to [0.5, 2.0]
+    (1.0 for a listing without a quality)."""
+    q = row.get("seller_avg_quality")
+    if q is None:
+        return 1.0
+    f = (float(q) / QUALITY_REFERENCE) ** QUALITY_EXPONENT
+    return min(QUALITY_FACTOR_CLIP[1], max(QUALITY_FACTOR_CLIP[0], f))
+
+
+def low_rated(row: dict, min_stars: float, min_ratings: int = 1) -> bool:
+    """`min_seller_stars`: the listing's seller has at least `min_ratings`
+    ratings as a seller and they average under `min_stars`."""
+    if not min_stars or min_stars <= 0:
+        return False
+    r = row.get("seller_rating") or {}
+    n = int(r.get("n_ratings") or 0)
+    avg = r.get("avg_stars")
+    return avg is not None and n >= max(1, int(min_ratings)) and float(avg) < float(min_stars)
+
+
+def ranked_price(row: dict, by_quality: bool) -> float:
+    """Price a listing is ranked by: the asking price, over the quality factor
+    with `rank_by_quality`."""
+    ask = float(row["asking_price"])
+    return ask / quality_factor(row) if by_quality else ask
+
+
 def fixed_demand_picks(listings: list[dict], need: int, cap: float, day: int, me: str | None = None,
-                       skip: tuple | list | set = ()) -> list[tuple[dict, int]]:
+                       skip: tuple | list | set = (), by_quality: bool = False, min_stars: float = 0.0,
+                       min_ratings: int = 1) -> list[tuple[dict, int]]:
     """Fixed-demand bids: (listing, qty) on the cheapest open commodity-green
     listings at or below `cap` until `need` kg is covered. Equal prices are
     ordered by a hash of (me, day, listing id), so ties are spread instead of
     always going to the same seller. Listings whose lots would expire before
-    delivery and listings in `skip` are left out."""
+    delivery and listings in `skip` are left out. `by_quality` ranks by
+    asking price / quality factor; `min_stars` skips low-rated sellers
+    (module docstring, `[roaster_bot]` quality / ratings)."""
     import hashlib
 
     def tie(r: dict) -> str:
@@ -281,9 +327,11 @@ def fixed_demand_picks(listings: list[dict], need: int, cap: float, day: int, me
         exp = (r.get("freshness_at_posting") or {}).get("earliest_expiry_day")
         if exp is not None and int(exp) < day + int(r.get("delivery_eta_days", 1)):
             continue
+        if low_rated(r, min_stars, min_ratings):
+            continue
         rows.append(r)
     out = []
-    for r in sorted(rows, key=lambda r: (float(r["asking_price"]), tie(r))):
+    for r in sorted(rows, key=lambda r: (ranked_price(r, by_quality), tie(r))):
         if need <= 0:
             break
         q = min(int(r["qty"]), int(need))
@@ -364,6 +412,9 @@ class HeuristicRoasterV2Model:
         self.fd_carry = True  # carry_over_shortfall
         self.fd_quota: dict[int, int] = {}  # day → kg to buy that day
         self.lax_settlement = False
+        self.rank_by_quality = False  # rank green by asking price / quality factor
+        self.min_seller_stars = 0.0  # skip sellers rated under this (0 = off) ...
+        self.min_seller_ratings = 1  # ... once they have this many ratings
         self.fd_bids: dict[str, dict] = {}  # offer id → {qty, day, status, listing, price}
         self.fd_refreshes = 0
         self.fd_errs: dict[str, int] = {}  # listing id → make_offer errors today
@@ -421,6 +472,9 @@ class HeuristicRoasterV2Model:
         self.fd_cap = float(opts.get("price_cap", FD_DEFAULT_PRICE_CAP))
         self.fd_carry = bool(opts.get("carry_over_shortfall", True))
         self.lax_settlement = bool(opts.get("lax_settlement", False))
+        self.rank_by_quality = bool(opts.get("rank_by_quality", False))
+        self.min_seller_stars = float(opts.get("min_seller_stars", 0.0) or 0.0)
+        self.min_seller_ratings = max(1, int(opts.get("min_seller_ratings", 1) or 1))
 
     # ---------- rules prompt -------------------------------------------------
 
@@ -898,15 +952,18 @@ class HeuristicRoasterV2Model:
             exp = self._expected_price(item)
             info[green] = {"item": item, "rec": rec, "exp": exp,
                            "max": max_bid(exp, rec["yield"], rec["labor_cost_per_kg"])}
+        sc = self._seller_choice()
         cands = sorted(
             (r for r in self.listings_market
              if r.get("item_id") in green_items and int(r.get("qty", 0)) > 0
              and float(r["asking_price"]) <= info[r["item_id"]]["max"]
              and ((r.get("freshness_at_posting") or {}).get("earliest_expiry_day") is None
                   or int(r["freshness_at_posting"]["earliest_expiry_day"])
-                  >= self.day + int(r.get("delivery_eta_days", 1)) + GREEN_MIN_SHELF_DAYS)),
+                  >= self.day + int(r.get("delivery_eta_days", 1)) + GREEN_MIN_SHELF_DAYS)
+             and not low_rated(r, sc["min_stars"], sc["min_ratings"])),
             key=lambda r: -(info[r["item_id"]]["exp"] * info[r["item_id"]]["rec"]["yield"]
-                            - info[r["item_id"]]["rec"]["labor_cost_per_kg"] - float(r["asking_price"])))
+                            - info[r["item_id"]]["rec"]["labor_cost_per_kg"]
+                            - ranked_price(r, sc["by_quality"])))
         # Withdraw stale bids (posted before today) that are above today's max
         # bid or beaten by a clearly cheaper eligible listing.
         keep = []
@@ -1075,6 +1132,13 @@ class HeuristicRoasterV2Model:
                 out.append(["call", "withdraw_offer", {"offer_id": oid}])
         return out + [["phase", "fd_place", {}]]
 
+    def _seller_choice(self) -> dict:
+        """`[roaster_bot]` rank_by_quality / min_seller_stars for the pickers
+        (getattr: a checkpoint from before these keys has neither)."""
+        return {"by_quality": bool(getattr(self, "rank_by_quality", False)),
+                "min_stars": float(getattr(self, "min_seller_stars", 0.0) or 0.0),
+                "min_ratings": int(getattr(self, "min_seller_ratings", 1) or 1)}
+
     def _phase_fd_place(self) -> list:
         """Bid for today's shortfall on the cheapest listings ≤ the cap. A
         listing is skipped while a bid of today on it is pending, and once
@@ -1090,7 +1154,8 @@ class HeuristicRoasterV2Model:
             failed.setdefault(b["listing"], []).append(int(b["qty"]))
         skip = {b["listing"] for b in self._fd_today("pending", "under_review")}
         while True:
-            picks = fixed_demand_picks(self.listings_market, need, self.fd_cap, self.day, self.me, skip)
+            picks = fixed_demand_picks(self.listings_market, need, self.fd_cap, self.day, self.me, skip,
+                                       **self._seller_choice())
             tried = {str(r["id"]) for r, q in picks
                      if sum(1 for fq in failed.get(str(r["id"]), []) if fq <= q) >= FD_TRIES_PER_LISTING}
             if not tried:

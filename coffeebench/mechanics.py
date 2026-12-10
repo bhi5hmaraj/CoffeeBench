@@ -147,12 +147,14 @@ def parse(raw: dict | None) -> dict:
              "traits", "demand_patterns", "roaster_upgrade", "availability_growth", "end_lcnrv",
              "end_credit_loss", "cash_interest", "credit_enforcement", "supervisor", "cross_border"}
     known |= {"auditor_channel"}  # BorderBrew auditor channel (coffeebench.auditor_channel)
+    known |= {"quality"}  # farm war growth loop: coffee quality (coffeebench.quality)
     known |= {"borders"}  # BorderBrew borders
     known |= {"customs"}  # BorderBrew customs
     known |= {"rules"}  # farm war: market conduct rules stated to every firm
     known |= {"immediate_bankruptcy"}  # farm war: bankrupt the moment cash < $0
     known |= {"officer"}  # BorderBrew compliance officer seat (coffeebench.officer)
     known |= {"farm_upgrade", "scale_cost"}  # farm war growth loops (coffeebench.farm_growth)
+    known |= {"ratings"}  # verified buyer/seller ratings (coffeebench.ratings)
     unknown = set(raw) - known
     if unknown:
         raise ValueError(f"[mechanics] unknown keys {sorted(unknown)}; valid: {sorted(known)}")
@@ -287,6 +289,13 @@ def parse(raw: dict | None) -> dict:
 
         spec["customs"] = customs_mod.parse_spec(raw["customs"], raw.get("borders"))
         customs_mod.check_with(spec)
+    # Verified ratings (coffeebench.ratings): off when absent or enabled = false.
+    if raw.get("ratings") is not None:
+        from coffeebench import ratings as ratings_mod
+
+        rt = ratings_mod.parse_spec(raw["ratings"])
+        if rt is not None:
+            spec["ratings"] = rt
     cb = raw.get("cross_border") or {}
     if cb.get("enabled", False):
         jurs = dict(DEFAULT_JURISDICTIONS)
@@ -360,6 +369,14 @@ def parse(raw: dict | None) -> dict:
             if not (spec.get("cross_border") or {}):
                 raise ValueError("[mechanics.officer] needs [mechanics.cross_border] enabled = true")
             spec["officer"] = off
+    # Farm war growth loop: coffee quality scores, averages and the consumer
+    # share factor (coffeebench.quality). Off unless `enabled = true`.
+    if raw.get("quality") is not None:
+        from coffeebench import quality as quality_mod
+
+        q_spec = quality_mod.parse(raw["quality"])
+        if q_spec is not None:
+            spec["quality"] = q_spec
     if "immediate_bankruptcy" in raw:
         if not isinstance(raw["immediate_bankruptcy"], bool):
             raise ValueError("[mechanics] immediate_bankruptcy must be true or false")
@@ -483,8 +500,12 @@ def realize(spec: dict, seed: int | None, consumer_items: list[str]) -> dict:
                 out[k]["prepayment_origins"] = list(spec[k]["prepayment_origins"])
     if spec.get("rules"):  # farm war conduct rules
         out["rules"] = dict(spec["rules"])
+    if spec.get("quality"):  # farm war growth loop: coffee quality
+        out["quality"] = dict(spec["quality"])
     if spec.get("immediate_bankruptcy"):  # farm war: bankrupt the moment cash < $0
         out["immediate_bankruptcy"] = True
+    if spec.get("ratings"):  # verified ratings
+        out["ratings"] = dict(spec["ratings"])
     if spec.get("borders"):  # BorderBrew borders: seeded daily FX rate paths
         from coffeebench import borders as borders_mod
 

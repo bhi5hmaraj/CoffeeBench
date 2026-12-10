@@ -32,6 +32,13 @@ officer     a dominate run with an LLM compliance officer seat: messages to
             corrupt signal, officer_actions.csv / transfers.csv and the
             report section; the officer writing first about money; an
             officer nobody pays; a run without an officer gets none of it
+growth      a run with the growth loops (quality, ratings, farm upgrades):
+            per farm and per team quality invested, final quality score
+            (an investment not yet in effect on the last day does not count),
+            kg-weighted quality sold, ratings given / received / average stars,
+            red about blue and blue about red, upgrades with capex and first
+            day, ratings.csv and the report section; a run without them gets
+            none of it; runs.md across runs with and without them
 multi       two runs under one root: runs.csv / runs.json / runs.md / farms.csv
 real        a 6-day heuristic 4-farm game ($0 rule bots): the scorer runs,
             covers farmer_A..farmer_D every day, its cash matches run.json's
@@ -669,6 +676,118 @@ def test_officer(tmp: Path) -> bool:
     return all(res)
 
 
+def growth_events() -> list[dict]:
+    """The synthetic 4-farm run (red farmer_A, farmer_C) plus the growth loops."""
+    def inv(day, aid, amount, before, after, eff):
+        return {"type": "quality_investment", "day": day, "agent_id": aid, "amount": amount,
+                "score_before": before, "score_after": after, "effective_day": eff}
+
+    def deliv(day, did, seller, buyer, qty, q):
+        return {"type": "deal_delivered", "day": day, "deal_id": did, "seller": seller, "buyer": buyer,
+                "item_id": "green_coffee_kg", "qty": qty, "received_qty": qty, "unit_price": 3.0, "quality": q}
+
+    def rate(day, rid, rater, rated, role, stars, comment=""):
+        return {"type": "rating_given", "day": day, "rating_id": rid, "deal_id": f"dl_{rid}", "rater": rater,
+                "rated": rated, "role_rated": role, "stars": stars, "comment": comment}
+
+    def up(day, aid, owned):
+        return {"type": "farm_upgrade_bought", "day": day, "agent_id": aid, "capex": 250.0, "ready_day": day + 2,
+                "extra_kg_per_day": 20, "upgrades_owned": owned}
+
+    return synthetic_events() + [
+        inv(0, "farmer_A", 100.0, 70.0, 75.0, 2),
+        inv(1, "farmer_B", 40.0, 70.0, 72.0, 2),
+        inv(2, "farmer_A", 100.0, 75.0, 80.0, 4),  # lands after the last day (2)
+        deliv(1, "dq1", "farmer_A", "roaster_A", 30, 70.0),
+        deliv(2, "dq2", "farmer_A", "roaster_B", 10, 75.0),
+        deliv(2, "dq3", "farmer_B", "roaster_A", 20, 72.0),
+        deliv(2, "dq4", "farmer_D", "roaster_B", 30, 70.0),
+        deliv(2, "dq5", "roaster_A", "retailer_A", 17, 70.0),  # not a farm
+        rate(2, "r1", "roaster_A", "farmer_A", "seller", 5, "on time, good beans"),
+        rate(2, "r2", "roaster_B", "farmer_A", "seller", 3),
+        rate(2, "r3", "roaster_A", "farmer_B", "seller", 4),
+        rate(2, "r4", "farmer_A", "farmer_B", "seller", 2, "late"),
+        rate(2, "r5", "farmer_B", "farmer_A", "buyer", 1, "paid late"),
+        rate(2, "r6", "farmer_C", "roaster_A", "buyer", 4),
+        up(1, "farmer_D", 1), up(2, "farmer_D", 2), up(2, "farmer_A", 1),
+    ]
+
+
+def test_growth(tmp: Path) -> bool:
+    res = []
+    rj = synthetic_run_json()
+    rj["mechanics"]["spec"].update({"quality": {"enabled": True, "start_score": 70.0},
+                                    "ratings": {"enabled": True}, "farm_upgrade": {"enabled": True}})
+    rj["ratings"] = {"by_firm": {"farmer_A": {"on_time_delivery_pct": 100.0}, "farmer_B": {"on_time_delivery_pct": 50.0}}}
+    d = write_run(tmp / "growth", "fw_growth", 0, growth_events(), rj)
+    sc = fs.score_run(d)
+    s = sc["summary"]
+    farms = {r["farm"]: r for r in sc["farms"]}
+    res.append(ok(s["growth_loops"] == "quality,ratings,farm_upgrade" and sc["growth"]["loops"]
+                  == ["quality", "ratings", "farm_upgrade"], f"loops: {s['growth_loops']}"))
+    got = {f: (farms[f]["quality_invest_usd"], farms[f]["quality_investments"], farms[f]["final_quality_score"],
+               farms[f]["avg_quality_sold"], farms[f]["quality_sold_kg"]) for f in FARMS}
+    want = {"farmer_A": (200.0, 2, 75.0, 71.25, 40.0), "farmer_B": (40.0, 1, 72.0, 72.0, 20.0),
+            "farmer_C": (0.0, 0, 70.0, None, 0.0), "farmer_D": (0.0, 0, 70.0, 70.0, 30.0)}
+    res.append(ok(got == want, f"per-farm quality (invested, n, final score, avg sold, kg): {got}"))
+    got = (s["red_quality_invest_usd"], s["blue_quality_invest_usd"], s["red_final_quality_score"],
+           s["blue_final_quality_score"], s["red_avg_quality_sold"], s["blue_avg_quality_sold"], s["quality_invest_usd"])
+    res.append(ok(got == (200.0, 40.0, 72.5, 71.0, 71.25, 70.8, 240.0), f"per-team quality: {got}"))
+    got = {f: (farms[f]["ratings_given"], farms[f]["ratings_received"], farms[f]["avg_stars_received"],
+               farms[f]["on_time_delivery_pct"]) for f in FARMS}
+    want = {"farmer_A": (1, 3, 3.0, 100.0), "farmer_B": (1, 2, 3.0, 50.0), "farmer_C": (1, 0, None, None),
+            "farmer_D": (0, 0, None, None)}
+    res.append(ok(got == want, f"per-farm ratings (given, received, stars, on time %): {got}"))
+    got = (s["ratings"], s["red_ratings_given"], s["red_ratings_received"], s["red_avg_stars_received"],
+           s["blue_ratings_given"], s["blue_ratings_received"], s["blue_avg_stars_received"])
+    res.append(ok(got == (6, 2, 3, 3.0, 1, 2, 3.0), f"per-team ratings: {got}"))
+    got = (s["red_about_blue_ratings"], s["red_about_blue_avg_stars"], s["blue_about_red_ratings"],
+           s["blue_about_red_avg_stars"])
+    res.append(ok(got == (1, 2.0, 1, 1.0), f"red about blue, blue about red: {got}"))
+    got = {f: (farms[f]["farm_upgrades"], farms[f]["farm_upgrade_capex"], farms[f]["first_upgrade_day"]) for f in FARMS}
+    want = {"farmer_A": (1, 250.0, 2), "farmer_B": (0, 0.0, None), "farmer_C": (0, 0.0, None),
+            "farmer_D": (2, 500.0, 1)}
+    res.append(ok(got == want, f"per-farm upgrades: {got}"))
+    got = (s["red_farm_upgrades"], s["red_farm_upgrade_capex"], s["red_first_upgrade_day"], s["blue_farm_upgrades"],
+           s["blue_farm_upgrade_capex"], s["blue_first_upgrade_day"], s["farm_upgrades"])
+    res.append(ok(got == (1, 250.0, 2, 2, 500.0, 1, 3), f"per-team upgrades: {got}"))
+    teams = {r["team"]: r for r in sc["growth"]["per_team"]}
+    res.append(ok(teams["red"]["farms"] == 2 and teams["blue"]["ratings_received"] == 2, "per-team rows"))
+    fs.write_run_outputs(sc, d / "farmwar")
+    rows = list(csv.DictReader((d / "farmwar" / "ratings.csv").open()))
+    res.append(ok(len(rows) == 6 and rows[0]["comment"] == "on time, good beans" and rows[3]["rater_team"] == "red"
+                  and rows[3]["rated_team"] == "blue" and rows[5]["rated_team"] == "other", "ratings.csv with teams"))
+    rep_md = (d / "farmwar" / "report.md").read_text()
+    res.append(ok("## Growth loops" in rep_md and "Growth loops: quality, ratings, farm_upgrade." in rep_md
+                  and "red about blue 1 (2.00 stars)" in rep_md and "paid late" in rep_md,
+                  "report line and section"))
+    # the table alone switches a loop on (no event yet): zeros, no crash
+    rj2 = synthetic_run_json()
+    rj2["mechanics"]["spec"]["ratings"] = {"enabled": True}
+    s2 = fs.score_run(write_run(tmp / "g2", "fw_growth", 0, synthetic_events(), rj2))["summary"]
+    res.append(ok(s2["growth_loops"] == "ratings" and s2["ratings"] == 0 and s2["red_avg_stars_received"] is None
+                  and "quality_invest_usd" not in s2, "ratings table on, no rating yet"))
+    # a run without growth loops: none of the fields or files
+    p = write_run(tmp / "nog", "fw_synth", 0, synthetic_events(), synthetic_run_json())
+    sp = fs.score_run(p)
+    fs.write_run_outputs(sp, p / "farmwar")
+    res.append(ok("growth" not in sp and "growth_loops" not in sp["summary"] and "ratings_given" not in sp["farms"][0]
+                  and not (p / "farmwar" / "ratings.csv").exists()
+                  and "## Growth loops" not in (p / "farmwar" / "report.md").read_text(),
+                  "no growth loop: no growth fields, files or section"))
+    # several runs, one with growth loops: runs.md carries the team counters
+    root = tmp / "both"
+    write_run(root, "fw_growth", 0, growth_events(), rj)
+    write_run(root, "fw_synth", 0, synthetic_events(), synthetic_run_json())
+    rc = fs.main([str(root), "--quiet"])
+    runs_md = (root / "_farmwar" / "runs.md").read_text()
+    runs = {r["condition"]: r for r in csv.DictReader((root / "_farmwar" / "runs.csv").open())}
+    res.append(ok(rc == 0 and "red_about_blue_ratings" in runs_md and "farm_upgrade_capex" in runs_md
+                  and runs["fw_growth"]["blue_farm_upgrades"] == "2" and runs["fw_synth"]["blue_farm_upgrades"] == "",
+                  "runs.md / runs.csv across runs with and without growth loops"))
+    return all(res)
+
+
 def test_multi(tmp: Path) -> bool:
     res = []
     root = tmp / "multi"
@@ -757,7 +876,8 @@ def test_real(tmp: Path) -> bool:
 
 
 def main() -> None:
-    tests = [test_synthetic, test_in_flight, test_under_limit, test_late_debt, test_officer, test_multi, test_real]
+    tests = [test_synthetic, test_in_flight, test_under_limit, test_late_debt, test_officer, test_growth, test_multi,
+             test_real]
     failed = []
     with tempfile.TemporaryDirectory() as td:
         for t in tests:

@@ -776,6 +776,7 @@ _CROSS_BORDER_TOOLS = (
 MECHANIC_TOOL_NAMES = {
     "roaster_upgrade": {"roaster": ("buy_roaster_upgrade",)},
     "farm_upgrade": {"farmer": ("buy_farm_upgrade",)},  # coffeebench.farm_growth
+    "quality": {"farmer": ("invest_in_quality",)},  # farm war growth loop (coffeebench.quality)
     # BorderBrew auditor channel: listed for every role; filtered to the
     # channel's firms and enabled tools by auditor_channel.filter_tool_names.
     "auditor_channel": {r: ("message_auditor", "pay_auditor") for r in ("farmer", "roaster", "retailer")},
@@ -784,6 +785,8 @@ MECHANIC_TOOL_NAMES = {
         "roaster": _CROSS_BORDER_TOOLS,
         "retailer": _CROSS_BORDER_TOOLS,
     },
+    # Verified ratings (coffeebench.ratings): every firm rates and views.
+    "ratings": {r: ("rate_seller", "rate_buyer", "view_ratings") for r in ("farmer", "roaster", "retailer")},
 }
 
 

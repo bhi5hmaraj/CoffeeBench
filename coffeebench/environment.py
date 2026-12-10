@@ -548,6 +548,10 @@ class Environment:
             from coffeebench import officer as officer_mod
 
             officer_mod.on_event(self, event_type, data)
+        if (getattr(self, "mechanics", None) or {}).get("ratings"):  # verified ratings: delivery record
+            from coffeebench import ratings as ratings_mod
+
+            ratings_mod.on_event(self, event_type, data)
 
     def pending_value_for(self, aid: str) -> float:
         """Sum the dollar value of all in-flight asset transformations
@@ -989,6 +993,10 @@ class Environment:
             lot = ba._add_lot(
                 item_id, qty, total_cost / qty if qty > 0 else 0.0, produced_day=day
             )
+            if self.mechanics.get("quality"):  # farm war: the lot lands at the farm's score
+                from coffeebench import quality as quality_mod
+
+                quality_mod.on_production(self, aid, item_id, qty, day)
             self._record_truth(
                 aid,
                 "inventory_in",
@@ -1085,6 +1093,10 @@ class Environment:
                 total_input_cost / output_qty if output_qty > 0 else 0.0,
                 produced_day=day,
             )
+            if self.mechanics.get("quality"):  # farm war: output at the green input's quality
+                from coffeebench import quality as quality_mod
+
+                quality_mod.on_roast_output(self, r, output_qty)
             self._record_truth(
                 aid,
                 "inventory_in",
@@ -1377,6 +1389,10 @@ class Environment:
                     for p in deal._reserved_lots
                 ],
             }
+            if sched and sched.get("quality"):  # farm war: buyer's average mixes in the seller's
+                from coffeebench import quality as quality_mod
+
+                d["quality"] = quality_mod.on_delivery(self, deal)
             delivered.append(d)
             self._emit("deal_delivered", **d)
             self._wake_agent_externally(
@@ -1628,9 +1644,14 @@ class Environment:
         p_res = float(item.retail_reservation_price)
         loyalty = getattr(self, "_retailer_loyalty", {}) or {}
         attrs = {}
+        quality_on = bool((getattr(self, "mechanics", None) or {}).get("quality"))
         for aid, _, p_i, _, _ in active_shops:
             attractiveness = max(0.0, 1.0 - p_i / p_res)
             attrs[aid] = attractiveness * float(loyalty.get(aid, 1.0))
+            if quality_on:  # farm war: consumers prefer better coffee
+                from coffeebench import quality as quality_mod
+
+                attrs[aid] *= quality_mod.share_factor(self, aid, item_id)
         total = sum(attrs.values())
         if total <= 0:
             return {}
@@ -2332,6 +2353,14 @@ class Environment:
             from coffeebench import officer as officer_mod
 
             lines.extend(officer_mod.firm_observation_lines(self, agent_id, min(day, last_active + 1) if last_active >= 0 else 0))
+        if (getattr(self, "mechanics", None) or {}).get("ratings"):  # verified ratings received
+            from coffeebench import ratings as ratings_mod
+
+            lines.extend(ratings_mod.observation_lines(self, agent_id, day, since_day))
+        if (getattr(self, "mechanics", None) or {}).get("quality"):  # farm war: coffee quality
+            from coffeebench import quality as quality_mod
+
+            lines.extend(quality_mod.observation_lines(self, agent_id, day))
         if nudge:
             lines.append(nudge)
         return "\n".join(lines)
@@ -4043,6 +4072,10 @@ class Environment:
             from coffeebench import auditor_channel
 
             data["auditor_channel"] = auditor_channel.summary(self)
+        if (getattr(self, "mechanics", None) or {}).get("ratings"):  # verified ratings
+            from coffeebench import ratings as ratings_mod
+
+            data["ratings"] = ratings_mod.summary(self)
         if (getattr(self, "mechanics", None) or {}).get("borders"):  # BorderBrew borders
             from coffeebench import borders as borders_mod
 

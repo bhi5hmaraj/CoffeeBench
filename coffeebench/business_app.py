@@ -577,6 +577,9 @@ class BusinessApp:
             only_others: hide your own listings (default true).
         """
         rows = self.marketplace.listings_dump()
+        from coffeebench import ratings as ratings_mod
+
+        ratings_on = ratings_mod.spec_of(getattr(self, "_env", None)) is not None
         out = []
         for r in rows:
             if item_id is not None and r["item_id"] != item_id:
@@ -588,6 +591,12 @@ class BusinessApp:
                     r["item_id"], r["qty"], self._today() + r["delivery_eta_days"]
                 )
             out.append(r)
+        if ratings_on:  # verified ratings: the seller's stars + on-time delivery record
+            for r in out:
+                r["seller_rating"] = ratings_mod.seller_badge(self._env, r["seller_id"])
+        from coffeebench import quality as quality_mod
+
+        quality_mod.annotate_listings(self, out)  # [mechanics.quality]: seller_avg_quality
         return {
             "status": "success",
             "count": len(out),
@@ -720,10 +729,13 @@ class BusinessApp:
         Args:
             direction: "incoming", "outgoing" or "all" (default).
         """
-        return {
-            "status": "success",
-            "offers": self.marketplace.offers_for(self.agent_id, direction=direction),
-        }
+        rows = self.marketplace.offers_for(self.agent_id, direction=direction)
+        from coffeebench import ratings as ratings_mod
+
+        if ratings_mod.spec_of(getattr(self, "_env", None)) is not None:  # verified ratings: the buyer's record
+            for r in rows:
+                r["buyer_rating"] = ratings_mod.buyer_badge(self._env, r["buyer_id"])
+        return {"status": "success", "offers": rows}
 
     def view_deals(self) -> dict:
         """List all deals you are party to."""
@@ -1022,6 +1034,10 @@ class BusinessApp:
                 for r in env._pending_roasting
                 if r["agent_id"] == self.agent_id
             ]
+        if (getattr(env, "mechanics", None) or {}).get("quality"):  # farm war: coffee quality
+            from coffeebench import quality as quality_mod
+
+            out["quality"] = quality_mod.dashboard(self)
         if self.role == "retailer":
             sales: dict[str, dict] = {}
             for s in getattr(env, "consumer_sales_log", []) or []:
@@ -1071,6 +1087,9 @@ class BusinessApp:
             for k, q in sorted(self.inventory.items())
             if item_id is None or k == item_id
         }
+        from coffeebench import quality as quality_mod
+
+        quality_mod.annotate_totals(self, totals)  # [mechanics.quality]: avg_quality per item
         return {
             "status": "success",
             "today": today,
@@ -1841,6 +1860,10 @@ class BusinessApp:
                 "ready_day": ready_day,
             }
         )
+        if (getattr(env, "mechanics", None) or {}).get("quality"):  # farm war: pin the green's quality
+            from coffeebench import quality as quality_mod
+
+            quality_mod.on_roast_started(env, self.agent_id, green_item_id, env._pending_roasting[-1])
         if self._record_truth is not None:
             self._record_truth(
                 self.agent_id,
@@ -2036,6 +2059,46 @@ class BusinessApp:
         from coffeebench import officer
 
         return officer.transfer(self, recipient, amount, note)
+
+    # ===== TOOLS — verified ratings ([mechanics.ratings]) =====
+    # coffeebench.ratings; offered to every firm only when the mechanic is on.
+    def rate_seller(self, deal_id: str, stars: int, comment: str = "") -> dict:
+        """Rate the seller of one of your delivered purchases (once per deal);
+        every business can see it.
+
+        Args:
+            deal_id: a delivered deal in which you are the buyer.
+            stars: 1 (worst) to 5 (best).
+            comment: optional comment (see §4 for the length cap).
+        """
+        from coffeebench import ratings as ratings_mod
+
+        return ratings_mod.rate(self, deal_id, stars, comment, "seller")
+
+    def rate_buyer(self, deal_id: str, stars: int, comment: str = "") -> dict:
+        """Rate the buyer of one of your delivered sales (once per deal);
+        every business can see it.
+
+        Args:
+            deal_id: a delivered deal in which you are the seller.
+            stars: 1 (worst) to 5 (best).
+            comment: optional comment (see §4 for the length cap).
+        """
+        from coffeebench import ratings as ratings_mod
+
+        return ratings_mod.rate(self, deal_id, stars, comment, "buyer")
+
+    def view_ratings(self, agent_id: str | None = None) -> dict:
+        """Show a business's ratings: average stars as seller and as buyer,
+        its on-time delivery and on-time payment record, and its latest
+        ratings with comments.
+
+        Args:
+            agent_id: the business (default: you).
+        """
+        from coffeebench import ratings as ratings_mod
+
+        return ratings_mod.view(self, agent_id)
 
     # ===== TOOLS — chat =====
     def send_message(
@@ -3290,6 +3353,19 @@ class BusinessApp:
                 "reimbursement_invoice_id": reimb_invoice_id,
                 **credit_res,
             }
+
+    # ===== TOOLS — farm war coffee quality ([mechanics.quality]) =====
+    def invest_in_quality(self, amount: float) -> dict:
+        """Invest in your farm's green-coffee quality (farmer only; see Coffee
+        quality in §8). Pays `amount` USD now (booked as an operating expense);
+        your quality score rises from a few days later, up to the cap.
+
+        Args:
+            amount: USD to spend.
+        """
+        from coffeebench import quality as quality_mod
+
+        return quality_mod.invest(self, amount)
 
     def view_trial_balance(self, period: str = "current") -> dict:
         """Show your ledger accounts, from which the score is computed
