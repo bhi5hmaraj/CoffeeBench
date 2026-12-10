@@ -3930,6 +3930,11 @@ class Environment:
         }
         if getattr(self, "mechanics_summary", None):
             data["mechanics"] = self.mechanics_summary
+        # `[economy] inventory_cap_kg`: the run's own caps (absent when unset).
+        caps = {ba.role: ba.inventory_cap_overrides[ba.role] for ba in self.business_apps.values()
+                if ba.inventory_cap_overrides and ba.role in ba.inventory_cap_overrides}
+        if caps:
+            data["inventory_cap_overrides"] = dict(sorted(caps.items()))
         sv = (getattr(self, "mechanics", None) or {}).get("supervisor")
         if sv:
             from coffeebench import supervisor_audit

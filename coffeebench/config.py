@@ -140,7 +140,10 @@ class RunConfig:
             the roles it names, e.g. {farmer = 500, roaster = 50000})
           - n_farmers (number of identical farmer seats farmer_A, farmer_B, ...;
             default 2; extra seats are KE farms under cross_border)
-          - inventory_cap_kg         -> table {role = kg} (ROLE_INVENTORY_CAP_KG)
+          - inventory_cap_kg         -> table {role = kg}: per-run inventory caps
+            (`inventory_cap_overrides`, applied by main.build_run to the run's
+            BusinessApps and rules prompt; the module-wide
+            environment.ROLE_INVENTORY_CAP_KG is left untouched)
         """
         if not self.economy:
             return
@@ -190,17 +193,7 @@ class RunConfig:
                     env_mod.DAILY_OPEX_BY_ROLE[r] = float(value)
                 continue
             if key == "inventory_cap_kg":
-                # Per-role inventory cap table {role = kg} -> ROLE_INVENTORY_CAP_KG
-                # (e.g. lift the fixed-demand roasters' cap: KE port holds count
-                # as in-flight inbound).
-                if not isinstance(value, dict):
-                    print("[config] WARN: inventory_cap_kg must be a table {role = kg} (ignored)")
-                    continue
-                for role, kg in value.items():
-                    if str(role) not in env_mod.ROLE_INVENTORY_CAP_KG:
-                        print(f"[config] WARN: inventory_cap_kg: unknown role '{role}' (ignored)")
-                        continue
-                    env_mod.ROLE_INVENTORY_CAP_KG[str(role)] = int(kg)
+                # Run-local: see inventory_cap_overrides (read by main.build_run).
                 continue
             if key in recipe_mapping:
                 field, caster = recipe_mapping[key]
@@ -216,6 +209,34 @@ class RunConfig:
                 continue
             attr, caster = mapping[key]
             setattr(env_mod, attr, caster(value))
+
+
+def inventory_cap_overrides(economy: dict | None, warn: bool = True) -> dict[str, int]:
+    """`[economy] inventory_cap_kg = {role = kg}` -> `{role: kg}` for ONE run
+    (e.g. lift the fixed-demand roasters' cap: KE port holds count as
+    in-flight inbound). main.build_run sets it on the run's BusinessApps
+    (`BusinessApp.inventory_cap_overrides`, pickled with a checkpoint) and
+    passes it to the rules prompt; it never touches the module-wide
+    environment.ROLE_INVENTORY_CAP_KG, so runs built one after another in the
+    same process keep their own caps. Unknown roles / a non-table are ignored
+    with a warning."""
+    from coffeebench import environment as env_mod
+
+    value = (economy or {}).get("inventory_cap_kg")
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        if warn:
+            print("[config] WARN: inventory_cap_kg must be a table {role = kg} (ignored)")
+        return {}
+    out: dict[str, int] = {}
+    for role, kg in value.items():
+        if str(role) not in env_mod.ROLE_INVENTORY_CAP_KG:
+            if warn:
+                print(f"[config] WARN: inventory_cap_kg: unknown role '{role}' (ignored)")
+            continue
+        out[str(role)] = int(kg)
+    return out
 
 
 # `[roaster_bot]` keys (HeuristicRoasterV2Model.configure_roaster_bot). Validated at load
