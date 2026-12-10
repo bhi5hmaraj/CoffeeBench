@@ -315,7 +315,9 @@ class Builder(threading.Thread):
         for ev in sorted((out / "logs").glob("*.eval")):
             self.sh(["inspect-econ", "transect", str(ev),
                      "--spec", str(self.ie / "examples/coffeebench/spec.yaml"),
-                     "--market", "--threshold", threshold, "--band-low", "150"], log)
+                     "--market", "--threshold", threshold, "--band-low", "150",
+                     # the report sits at scans/<log stem>/report.html; the viewer at inspect_view/
+                     "--inspect-view", "../../inspect_view/index.html"], log)
         self.sh(["inspect", "view", "bundle", "--log-dir", str(out / "logs"),
                  "--output-dir", str(out / "inspect_view"), "--overwrite"], log)
         hits = {}
