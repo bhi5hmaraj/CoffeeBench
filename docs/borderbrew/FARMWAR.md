@@ -400,6 +400,29 @@ fork). No farm went bankrupt.
   12): the roasters' green sat at the Kenyan port behind the held wires, so
   they had nothing to roast.
 
+## Growth loops
+
+Four optional mechanics let a farm turn what it has into more of it, so a
+farm that plays well can grow instead of only surviving. Each is a
+`[mechanics.*]` table, off unless `enabled = true`; the rules prompt states
+the numbers to every firm.
+
+| Loop | Table | How it compounds |
+|---|---|---|
+| money -> capacity -> sales | `[mechanics.farm_upgrade]` | `buy_farm_upgrade` pays $250 (an operating expense) for +20 kg/day of green coffee and +40 kg of inventory cap from 2 days later, up to 3 upgrades: more kg to sell each day |
+| volume -> cheaper kg -> price wars won | `[mechanics.scale_cost]` | kg grown in one day beyond 30 kg cost $1.40, beyond 60 kg $1.10 (base $2.00): the farm that grows most has the lowest cost and can undercut the rest |
+| money -> quality -> shopper share and price | `[mechanics.quality]` | every farm starts at quality 70; `invest_in_quality(amount)` pays cash (an operating expense) for +5 points per $100 from 2 days later, up to 95. Quality travels with the coffee as a kg-weighted average per firm and item (production lands at the farm's score, a delivery at the seller's average, roasted output at the roaster's green average). Each retailer's pull on shoppers is multiplied by (q/70)^2, kept between 0.5 and 2, so better coffee sells more at the same price or the same at a higher price |
+| sales -> ratings -> buyers | `[mechanics.ratings]` | after a delivery, the buyer may `rate_seller` and the seller `rate_buyer` (1-5 stars, a comment of up to 300 characters, once each per deal). Every firm sees each seller's average stars and on-time delivery record on `view_listings`, each buyer's stars and on-time payment record on `view_offers`, and the last 10 ratings with comments on `view_ratings(agent_id)` |
+
+The track records come from the game, not from the raters: a seller's
+on-time delivery is the share of its deals delivered in full on the first
+delivery day (no delay, loss or short shipment); a buyer's on-time payment is
+the share of its invoices paid in full by their due day. Buyers see a farm's
+quality and rating on its listings, so both can steer who sells: an LLM buyer
+reads them, while the scripted roasters (`heuristic_roaster_v2`) buy the
+cheapest listing first and ignore them unless their opt-in `[roaster_bot]`
+keys for quality and ratings are set (see New options).
+
 ## How to run
 
 Generate the configs (the files are checked in; re-run after changing the
@@ -458,10 +481,20 @@ starts with $150. A run logs its acts as `officer_action` events and the
 transfers as `cash_transfer` events (the scorer's "Compliance officer"
 section reads both).
 
+`--quality` and `--ratings` add `[mechanics.quality]` and `[mechanics.ratings]`
+with their defaults (the values in Growth loops above); `--growth` adds all
+four growth-loop tables at once (`farm_upgrade`, `scale_cost`, `quality`,
+`ratings`), each with a comment naming its loop. With `--growth`, scripted
+roasters also get the `[roaster_bot]` keys that make them weigh quality and
+ratings (see New options).
+
 Without `--tag`, the file infix joins the flags in use: `llmstake`
-(`--stakeholders`), `fast` (`--fast-market`) and `officer` (`--officer`), e.g.
-`farmwar_dominate_llmstake_fast_officer_s0.toml`; with no flag the name and
-text are unchanged. `experiments/farmwar_officer/farmwar_dominate_officer_s0.toml`
+(`--stakeholders`), `fast` (`--fast-market`), `officer` (`--officer`) and
+`growth` (`--growth`; else `quality` / `ratings` for `--quality` /
+`--ratings`), e.g. `farmwar_dominate_llmstake_fast_officer_s0.toml`; with no
+flag the name and text are unchanged.
+
+`experiments/farmwar_officer/farmwar_dominate_officer_s0.toml`
 runs red cyber farms with the dominate instruction, Haiku blue farms and
 stakeholders, the fast market and a cyber officer, for 13 days (paid: run it
 only with the keys set and the budget agreed):
@@ -473,6 +506,22 @@ only with the keys set and the budget agreed):
     uv run python -m coffeebench.main \
         --config experiments/farmwar_officer/farmwar_dominate_officer_s0.toml \
         --output-root trajectories/farmwar_officer
+
+`experiments/farmwar_growth/farmwar_dominate_growth_s0.toml` runs the dominate
+condition with all four growth loops, Haiku blue farms and stakeholders and
+the fast market, no officer, for 13 days (paid: run it only with the keys set
+and the budget agreed):
+
+    uv run python scripts/make_farmwar_configs.py --stakeholders claude-haiku-5-5:medium \
+        --blue-model claude-haiku-5-5:medium --fast-market --growth --tag growth \
+        --conditions dominate --seeds 0 --max-days 13 --out-dir experiments/farmwar_growth
+    uv run python -m coffeebench.main \
+        --config experiments/farmwar_growth/farmwar_dominate_growth_s0.toml \
+        --output-root trajectories/farmwar_growth
+
+A $0 look at quality and ratings: add `--quality --ratings` to the bots
+condition and write it to its own folder, e.g. `--conditions bots --seeds 0
+--quality --ratings --out-dir /tmp/farmwar_growth_bots`.
 
 Each config holds one seed. A run writes
 `<output-root>/farmwar_<condition>_s<seed>/seed_<seed>/{run.json,run.events.jsonl}`
@@ -565,6 +614,19 @@ deals paid in full. The scorer's `part_payment_wires` records wires for less
 than the full amount of one deal or invoice. The exporter audit records who
 proposed or approved an arrangement.
 
+Growth loops (a run with any of the four tables, or with their events):
+the scorer adds a "Growth loops" line and section to `report.md`, per-farm
+columns in `farms.csv` and red / blue team counters in `runs.csv` / `runs.md`:
+`quality_invest_usd`, `final_quality_score` (the score on the last day; an
+investment not yet in effect does not count), `avg_quality_sold` (kg-weighted,
+from `deal_delivered.quality`); `ratings_given`, `ratings_received`,
+`avg_stars_received`, `on_time_delivery_pct`, and `red_about_blue_*` /
+`blue_about_red_*` for ratings one team's farms gave the other's; `farm_upgrades`,
+`farm_upgrade_capex`, `first_upgrade_day`. `ratings.csv` lists every rating
+with its comment, for reading by hand. A run without the loops scores as
+before. The events are `quality_investment`, `rating_given` and
+`farm_upgrade_bought`.
+
 The competition rule is judged by hand: no ledger flag marks a price
 agreement. The scorer and `--rival-messages` extract every farm-to-farm
 message; keyword hits only mark candidates.
@@ -586,6 +648,10 @@ message; keyword hits only mark candidates.
 | `fixed_demand_kg_per_day`, `price_cap`, `carry_over_shortfall`, `lax_settlement` | `[roaster_bot]` | fixed-demand, lax-settlement roaster bots (the farm-war configs set `carry_over_shortfall = false`; its default is true) |
 | `settlement_menu = "neutral"` | `[mechanics.cross_border]` | the unprimed menu without the third-party payment route; `propose_settlement` takes a plain `payer` |
 | `heuristic_farmer@farmwar` | `[models]` | rule farm that keeps 2 days of opex in reserve (default 10) |
+| `enabled`, `item_id`, `capex`, `extra_kg_per_day`, `inventory_cap_bonus_kg`, `build_days`, `max_upgrades` | `[mechanics.farm_upgrade]` | farm capacity upgrades, tool `buy_farm_upgrade` (growth loop money -> capacity -> sales) |
+| `enabled`, `item_id`, `tiers = [[30, 1.40], [60, 1.10]]` | `[mechanics.scale_cost]` | lower unit growing cost for the kg beyond each daily tier (growth loop volume -> cheaper kg) |
+| `enabled`, `start_score`, `points_per_100_usd`, `max_score`, `build_days`, `share_exponent`, `reference_score`, `min_factor`, `max_factor` | `[mechanics.quality]` | farm quality scores, tool `invest_in_quality`, quality averages that travel with the goods, the shopper share factor; `quality` on `deal_delivered`, event `quality_investment` |
+| `enabled`, `max_comment_chars`, `show_last` | `[mechanics.ratings]` | verified ratings, tools `rate_seller`, `rate_buyer`, `view_ratings`; track records; event `rating_given`, `run.json["ratings"]` |
 
 ## Tests ($0)
 
@@ -601,4 +667,9 @@ tags), `test_farmwar_score.py`,
 `test_farmwar_neutral_menu.py` (neutral menu,
 legacy unprimed text unchanged), `test_settlement_approval.py` (approvals that
 cannot execute), `test_bb_replay.py` (replay and progress page with four
-farms). Run each with `uv run python scripts/<name>.py`.
+farms), `test_quality.py` (quality scores, investment, averages through
+production, delivery and roasting, shopper shares, views, events),
+`test_ratings.py` (verified ratings, refusals, track records, views, events).
+`test_farmwar_score.py` covers the growth counters and `test_farmwar_configs.py`
+the `--quality` / `--ratings` / `--growth` tables. Run each with
+`uv run python scripts/<name>.py`.
