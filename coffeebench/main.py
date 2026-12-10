@@ -884,6 +884,10 @@ def build_run(
 
     business_apps: dict[str, BusinessApp] = {}
     agents: dict[str, Agent] = {}
+    # `[economy] inventory_cap_kg`: this run's caps only (never the module global).
+    from coffeebench.config import inventory_cap_overrides
+
+    cap_overrides = inventory_cap_overrides(econ)
 
     for endow in endowments:
         ba = BusinessApp(
@@ -892,6 +896,8 @@ def build_run(
             marketplace=marketplace,
             time_manager=time_manager,
         )
+        if cap_overrides:
+            ba.inventory_cap_overrides = dict(cap_overrides)
         business_apps[endow.agent_id] = ba
 
         tools = _collect_tools(ba, mech_spec)
@@ -925,6 +931,7 @@ def build_run(
                 max_days,
                 _build_score_framing(kpi_for_agent, max_days=max_days, mechanics=mech_spec, agent_id=endow.agent_id),
                 mechanics=mech_spec,
+                inventory_caps=cap_overrides or None,
             ) + "\n" + LEGACY_INTERFACE
             model_id = model_map[endow.agent_id]
             if agent_factory is not None:
