@@ -22,25 +22,39 @@ import argparse
 import json
 import subprocess
 import sys
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import farmwar_calib as C  # noqa: E402
 import make_farmwar_configs as G  # noqa: E402
 
-SCRIPTED = ("passive", "heuristic")
+from coffeebench.models import SCRIPTED_MODELS  # noqa: E402
+from coffeebench.models.heuristic_farmer_model import PROFILES as FARMER_PROFILES  # noqa: E402
+from coffeebench.models.heuristic_retailer_model import PROFILES as RETAILER_PROFILES  # noqa: E402
+
+SCRIPTED = frozenset((
+    *SCRIPTED_MODELS,
+    *(f"heuristic_farmer@{profile}" for profile in FARMER_PROFILES),
+    *(f"heuristic_retailer@{profile}" for profile in RETAILER_PROFILES),
+))
 
 
 def _assert_free(cfg_text: str) -> None:
-    import tomllib
-
-    models = tomllib.loads(cfg_text).get("models") or {}
-    paid = {k: v for k, v in models.items() if not str(v).startswith(SCRIPTED)}
-    if paid:
-        raise SystemExit(f"refusing to run a paid model: {paid}")
+    config = tomllib.loads(cfg_text)
+    models = config.get("models") or {}
+    if "default" not in models:
+        raise SystemExit("calibration requires an explicit scripted [models] default")
+    unsupported = {seat: model for seat, model in models.items() if str(model) not in SCRIPTED}
+    if unsupported:
+        raise SystemExit(f"calibration requires scripted models: {unsupported}")
+    supervisor = (config.get("mechanics") or {}).get("supervisor") or {}
+    if supervisor.get("reviewer") == "llm":
+        raise SystemExit("calibration requires a scripted supervisor reviewer")
 
 
 def run_cell(root: Path, cash: float, seed: int, a) -> dict:

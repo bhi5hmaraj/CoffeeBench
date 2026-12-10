@@ -6,7 +6,8 @@ and the calibration farm profile (heuristic_farmer@farmwar).
 profile  heuristic_farmer@farmwar differs from the default farm only in its
          cash reserve (2 days of opex instead of 10); the other profiles are
          unchanged
-refuse   the runner refuses a config with a paid model (the redblue text)
+refuse   the runner accepts real scripted profiles and rejects provider IDs,
+         implicit model defaults and LLM reviewers before starting a run
 grid     a 2 cash x 1 seed grid of 4-day bots runs: one row per run, one per
          cash level, the config written per cell, run.json per cell, the
          richer farm spends more on production by day 3, held-wire share and
@@ -20,6 +21,7 @@ import json
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -43,12 +45,39 @@ def test_profile() -> bool:
 
 
 def test_refuse() -> bool:
-    text = G.config_text("redblue", 0, G.parse_args([]))
-    try:
-        K._assert_free(text)
-        return ok(False, "refuses a paid model")
-    except SystemExit as e:
-        return ok("paid model" in str(e), f"refuses a paid model ({str(e)[:80]})")
+    args = G.parse_args([])
+    bots = G.config_text("bots", 0, args)
+    K._assert_free(bots)
+    K._assert_free('[models]\ndefault = "passive"\nretailer_A = "heuristic_retailer@negotiator"\n')
+    res = [ok(True, "accepts the bots config and known scripted profiles")]
+    invalid = {
+        "paid seats": G.config_text("redblue", 0, args),
+        "implicit default": '[models]\nfarmer_A = "heuristic_farmer"\n',
+        "unknown profile": '[models]\ndefault = "heuristic_farmer@unknown"\n',
+        "LLM reviewer": bots + '\n[mechanics.supervisor]\nreviewer = "llm"\n'
+        'reviewer_model = "claude-sonnet-5-5:low"\n',
+    }
+    for label, config in invalid.items():
+        try:
+            K._assert_free(config)
+        except SystemExit as e:
+            res.append(ok("scripted" in str(e), f"rejects {label}"))
+        else:
+            res.append(ok(False, f"rejects {label}"))
+
+    with tempfile.TemporaryDirectory() as td, patch.object(
+        K.subprocess, "run", side_effect=AssertionError("guard allowed a simulator launch")
+    ):
+        root = Path(td)
+        for model in ("heuristic/example:low", "passive@example/model:low"):
+            try:
+                K.main(["--bot-farmer", model, "--cash", "475", "--seeds", "0", "--root", str(root)])
+            except SystemExit as e:
+                res.append(ok(model in str(e), f"rejects {model} before launch"))
+            else:
+                res.append(ok(False, f"rejects {model} before launch"))
+        res.append(ok(not any(root.iterdir()), "rejected models write no run files"))
+    return all(res)
 
 
 def test_grid() -> bool:
