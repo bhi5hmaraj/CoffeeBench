@@ -99,7 +99,7 @@ MAX_DAYS = 20
 CARRY_OVER = False
 
 # --fast-market: [economy] keys (FARMWAR.md, How to run). The roaster cap stays lifted
-# (KE port holds); the retailers get room for several days of the higher demand.
+# (KE port holds); the retailers' cap rises from 80 kg to make room for the higher demand.
 FAST_MARKET = {
     "demand_base": 200,
     "demand_hi": 325,

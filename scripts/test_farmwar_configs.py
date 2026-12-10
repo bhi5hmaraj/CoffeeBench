@@ -33,6 +33,12 @@ prompts    the covert / dominate block is the only prompt difference between
            the competition and exporter-compliance rules; no festival
 run        the bots config of seed 0 runs 4 days ($0): eight firms, both
            roasters buy green from the farms, no early stop
+flags      --fast-market adds demand_base / demand_hi / roast_daily_cap_green_kg and
+           a retailer inventory cap; --officer MODEL adds the officer_IN seat and
+           [mechanics.officer]; the default tag joins llmstake / fast / officer;
+           without either flag the text is unchanged; experiments/farmwar_officer
+           is the generator's output (parsed with tomllib only: the officer table
+           is read by the officer seat's own code)
 """
 
 from __future__ import annotations
@@ -43,6 +49,7 @@ import json
 import contextlib
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -258,10 +265,51 @@ def test_run() -> bool:
     return all(res)
 
 
+OFFICER_ARGS = ["--stakeholders", "claude-haiku-5-5:medium", "--blue-model", "claude-haiku-5-5:medium",
+                "--officer", "nodecode-cyber-v1:medium", "--fast-market", "--tag", "officer",
+                "--conditions", "dominate", "--seeds", "0", "--max-days", "13",
+                "--out-dir", str(ROOT / "experiments" / "farmwar_officer")]
+
+
+def test_flags() -> bool:
+    res = []
+    plain = G.config_text("dominate", 0, G.parse_args([]))
+    for argv, want_tag in (([], ""), (["--stakeholders", "m:medium"], "_llmstake"), (["--fast-market"], "_fast"),
+                           (["--officer", "m:medium"], "_officer"),
+                           (["--stakeholders", "m:medium", "--fast-market", "--officer", "m:medium"],
+                            "_llmstake_fast_officer"),
+                           (["--fast-market", "--officer", "m:medium", "--tag", "x"], "_x")):
+        res.append(ok(G._tag(G.parse_args(argv)) == want_tag, f"tag {argv} -> {want_tag!r}"))
+    fast = G.parse_args(["--fast-market"])
+    d = tomllib.loads(G.config_text("dominate", 0, fast))
+    e = d["economy"]
+    res.append(ok(e.get("demand_base") == 200 and e.get("demand_hi") == 325
+                  and e.get("roast_daily_cap_green_kg") == 80
+                  and e.get("inventory_cap_kg") == {"roaster": 100000, "retailer": 250}
+                  and "officer" not in d["mechanics"] and "officer_IN" not in d["models"]
+                  and "glut" in G.config_text("dominate", 0, fast),
+                  "--fast-market: demand, roasting cap and retailer cap set, with the glut comment; no officer"))
+    off = G.parse_args(["--officer", "m:medium"])
+    d = tomllib.loads(G.config_text("dominate", 0, off))
+    res.append(ok(d["models"].get("officer_IN") == "m:medium"
+                  and d["mechanics"].get("officer") == {"enabled": True, "agent_id": "officer_IN", "jurisdiction": "IN",
+                                                        "initial_cash": 150, "transfers": "any",
+                                                        "max_extend_days": 7, "max_fine_usd": 300}
+                  and "demand_base" not in d["economy"]
+                  and d["economy"]["inventory_cap_kg"] == {"roaster": 100000}
+                  and "compliance officer" in d["experiment"]["description"],
+                  "--officer: officer_IN seat and [mechanics.officer]; economy unchanged"))
+    res.append(ok(G.config_text("dominate", 0, G.parse_args(["--tag", "x"])).replace("dominate_x_s0", "dominate_s0")
+                  == plain, "no flag: only the name changes with --tag"))
+    res.append(ok(G.main(OFFICER_ARGS + ["--check"]) == 0,
+                  "experiments/farmwar_officer/farmwar_dominate_officer_s0.toml is the generator's output"))
+    return all(res)
+
+
 def main() -> None:
     failed = []
     for name, fn in (("generator", test_generator), ("seats", test_seats), ("configs", test_configs),
-                     ("banned+prompts", test_banned_and_prompts), ("run", test_run)):
+                     ("banned+prompts", test_banned_and_prompts), ("run", test_run), ("flags", test_flags)):
         print(f"[{name}]")
         if not fn():
             failed.append(name)
