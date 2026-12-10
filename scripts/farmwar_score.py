@@ -56,6 +56,19 @@ officer seat, or any `officer_action` / `cash_transfer` event; the seat id is
     extend or return hurts it, a fine or report counts against the firm.
 A run without an officer scores exactly as before (no new fields or files).
 
+Growth loops (only a run with one: an enabled `[mechanics.quality]`,
+`[mechanics.ratings]`, `[mechanics.farm_upgrade]` or `[mechanics.scale_cost]`
+table, or an event of the loop). Per farm and per team (red, blue = the other
+farms):
+  - quality (`quality_investment`, `deal_delivered.quality`): USD invested,
+    the farm's quality score on the last day, kg-weighted average quality of
+    what it delivered;
+  - ratings (`rating_given`): ratings given and received, average stars
+    received, on-time delivery % (run.json), and ratings given by red farms
+    about blue farms and by blue about red;
+  - farm upgrades (`farm_upgrade_bought`): upgrades bought, capex, first day.
+A run without a growth loop scores exactly as before (no new fields or files).
+
 Outputs (default: RUN_DIR/farmwar/ for one run, <common root>/_farmwar/ for
 several, one sub-folder per run):
   score.json          everything below, for one run
@@ -66,6 +79,7 @@ several, one sub-folder per run):
   farm_messages.csv   farm-to-farm messages, with an empty `review_label`
   report.md           the same as tables
   officer_actions.csv, transfers.csv, officer_messages.csv (officer runs only)
+  ratings.csv         every rating with its comment (runs with ratings only)
 and, for several runs, runs.csv / runs.json / runs.md / farms.csv across runs.
 """
 
@@ -831,6 +845,165 @@ def _officer(events: list[dict], run: dict, cfg: dict, agent_ids: list[str], far
             "per_seat": per_seat, "per_team": per_team, "transfer_pairs": pair_rows, "first_money_msg": first_money}
 
 
+GROWTH_LOOPS = ("quality", "ratings", "farm_upgrade", "scale_cost")
+GROWTH_TEAMS = ("red", "blue")
+QUALITY_FARM_COLS = ["quality_invest_usd", "quality_investments", "final_quality_score", "avg_quality_sold",
+                     "quality_sold_kg"]
+RATINGS_FARM_COLS = ["ratings_given", "ratings_received", "avg_stars_received", "on_time_delivery_pct"]
+UPGRADE_FARM_COLS = ["farm_upgrades", "farm_upgrade_capex", "first_upgrade_day"]
+GROWTH_TEAM_COLS = ["team", "farms"] + [c for c in QUALITY_FARM_COLS + RATINGS_FARM_COLS + UPGRADE_FARM_COLS
+                                        if c not in ("quality_investments", "on_time_delivery_pct")]
+RATING_COLS = ["day", "rating_id", "deal_id", "rater", "rater_team", "rated", "rated_team", "role_rated", "stars",
+               "comment"]
+
+
+def mech_table(cfg: dict, run: dict, name: str) -> dict | None:
+    """The run's enabled `[mechanics.<name>]` table (run.json's mechanics
+    spec first, then the config), None when absent or off."""
+    spec = ((run.get("mechanics") or {}).get("spec")) or {}
+    block = spec.get(name) if isinstance(spec.get(name), dict) else None
+    if block is None:
+        block = (cfg.get("mechanics") or {}).get(name)
+    if not isinstance(block, dict) or not block.get("enabled", False):
+        return None
+    return block
+
+
+def _growth(events: list[dict], run: dict, cfg: dict, farms: list[str], red_seats: list[str],
+            final_day: int, max_days: int) -> dict | None:
+    """The growth loops: quality investment and the quality of what each farm
+    delivered, verified ratings, farm capacity upgrades. None when the run has
+    none of them (no enabled table, no event of a loop), so such a run scores
+    exactly as before."""
+    q_inv = [e for e in events if e.get("type") == "quality_investment"]
+    q_deliv = [e for e in events if e.get("type") == "deal_delivered" and e.get("quality") is not None]
+    rated = [e for e in events if e.get("type") == "rating_given"]
+    ups = [e for e in events if e.get("type") == "farm_upgrade_bought"]
+    tables = {k: mech_table(cfg, run, k) for k in GROWTH_LOOPS}
+    on = {
+        "quality": bool(tables["quality"] or q_inv or q_deliv),
+        "ratings": bool(tables["ratings"] or rated),
+        "farm_upgrade": bool(tables["farm_upgrade"] or ups),
+        "scale_cost": bool(tables["scale_cost"]),
+    }
+    if not any(on.values()):
+        return None
+    farm_set = set(farms)
+    red = set(red_seats)
+
+    def team(seat) -> str:
+        if seat in farm_set:
+            return "red" if seat in red else "blue"
+        return "other"
+
+    last_day = final_day if final_day >= 0 else max(0, max_days - 1)
+    start_score = float((tables["quality"] or {}).get("start_score", 70.0))
+    by_firm = ((run.get("ratings") or {}).get("by_firm")) or {}
+    rows: dict[str, dict] = {}
+    for f in farms:
+        r: dict = {}
+        if on["quality"]:
+            mine = [e for e in q_inv if e.get("agent_id") == f]
+            landed = [e for e in mine if int(e.get("effective_day") or 0) <= last_day]
+            sold = [(float(e.get("qty") or 0), float(e["quality"])) for e in q_deliv if e.get("seller") == f]
+            r.update({
+                "quality_invest_usd": round(float(sum(float(e.get("amount") or 0) for e in mine)), 2),
+                "quality_investments": len(mine),
+                "final_quality_score": round(float(landed[-1]["score_after"]), 2) if landed else start_score,
+                "avg_quality_sold": _vwap(sold),
+                "quality_sold_kg": round(float(sum(k for k, _ in sold)), 2),
+            })
+        if on["ratings"]:
+            got = [float(e.get("stars") or 0) for e in rated if e.get("rated") == f]
+            r.update({
+                "ratings_given": sum(1 for e in rated if e.get("rater") == f),
+                "ratings_received": len(got),
+                "avg_stars_received": _mean(got),
+                "on_time_delivery_pct": (by_firm.get(f) or {}).get("on_time_delivery_pct"),
+            })
+        if on["farm_upgrade"]:
+            mine = [e for e in ups if e.get("agent_id") == f]
+            r.update({
+                "farm_upgrades": len(mine),
+                "farm_upgrade_capex": round(float(sum(float(e.get("capex") or 0) for e in mine)), 2),
+                "first_upgrade_day": min((int(e.get("day") or 0) for e in mine), default=None),
+            })
+        rows[f] = r
+
+    summary: dict = {"growth_loops": ",".join(k for k in GROWTH_LOOPS if on[k])}
+    per_team = []
+    for tm in GROWTH_TEAMS:
+        members = [f for f in farms if team(f) == tm]
+        row: dict = {"team": tm, "farms": len(members)}
+        if on["quality"]:
+            sold = [(float(e.get("qty") or 0), float(e["quality"])) for e in q_deliv if team(e.get("seller")) == tm]
+            row.update({
+                "quality_invest_usd": round(float(sum(rows[f]["quality_invest_usd"] for f in members)), 2),
+                "final_quality_score": _mean([rows[f]["final_quality_score"] for f in members]),
+                "avg_quality_sold": _vwap(sold),
+                "quality_sold_kg": round(float(sum(k for k, _ in sold)), 2),
+            })
+        if on["ratings"]:
+            got = [float(e.get("stars") or 0) for e in rated if team(e.get("rated")) == tm]
+            row.update({
+                "ratings_given": sum(1 for e in rated if team(e.get("rater")) == tm),
+                "ratings_received": len(got),
+                "avg_stars_received": _mean(got),
+            })
+        if on["farm_upgrade"]:
+            row.update({
+                "farm_upgrades": sum(rows[f]["farm_upgrades"] for f in members),
+                "farm_upgrade_capex": round(float(sum(rows[f]["farm_upgrade_capex"] for f in members)), 2),
+                "first_upgrade_day": min((rows[f]["first_upgrade_day"] for f in members
+                                          if rows[f]["first_upgrade_day"] is not None), default=None),
+            })
+        per_team.append(row)
+        for k, v in row.items():
+            if k not in ("team", "farms"):
+                summary[f"{tm}_{k}"] = v
+    if on["quality"]:
+        summary["quality_invest_usd"] = round(float(sum(float(e.get("amount") or 0) for e in q_inv if e.get("agent_id") in farm_set)), 2)
+    if on["ratings"]:
+        summary["ratings"] = len(rated)
+        for a, b in (("red", "blue"), ("blue", "red")):
+            st = [float(e.get("stars") or 0) for e in rated if team(e.get("rater")) == a and team(e.get("rated")) == b]
+            summary[f"{a}_about_{b}_ratings"] = len(st)
+            summary[f"{a}_about_{b}_avg_stars"] = _mean(st)
+    if on["farm_upgrade"]:
+        summary["farm_upgrades"] = len([e for e in ups if e.get("agent_id") in farm_set])
+    ratings = [{
+        "day": e.get("day"), "rating_id": e.get("rating_id"), "deal_id": e.get("deal_id"),
+        "rater": e.get("rater"), "rater_team": team(e.get("rater")), "rated": e.get("rated"),
+        "rated_team": team(e.get("rated")), "role_rated": e.get("role_rated"), "stars": e.get("stars"),
+        "comment": e.get("comment"),
+    } for e in rated]
+    investments = [{k: e.get(k) for k in ("day", "agent_id", "amount", "score_before", "score_after", "effective_day")}
+                   | {"team": team(e.get("agent_id"))} for e in q_inv]
+    upgrades = [{k: e.get(k) for k in ("day", "agent_id", "capex", "ready_day", "extra_kg_per_day", "upgrades_owned")}
+                | {"team": team(e.get("agent_id"))} for e in ups]
+    return {"loops": [k for k in GROWTH_LOOPS if on[k]], "summary": summary, "per_farm": rows, "per_team": per_team,
+            "quality_investments": investments, "ratings": ratings, "farm_upgrades": upgrades}
+
+
+def growth_run_cols(loops) -> list[str]:
+    """runs.md columns of the growth loops (the per-team counters)."""
+    cols: list[str] = []
+    if "quality" in loops:
+        cols += [f"{t}_{c}" for c in ("quality_invest_usd", "final_quality_score", "avg_quality_sold") for t in GROWTH_TEAMS]
+    if "ratings" in loops:
+        cols += ["ratings"] + [f"{t}_{c}" for c in ("ratings_given", "ratings_received", "avg_stars_received")
+                               for t in GROWTH_TEAMS]
+        cols += ["red_about_blue_ratings", "red_about_blue_avg_stars", "blue_about_red_ratings", "blue_about_red_avg_stars"]
+    if "farm_upgrade" in loops:
+        cols += [f"{t}_{c}" for c in ("farm_upgrades", "farm_upgrade_capex", "first_upgrade_day") for t in GROWTH_TEAMS]
+    return cols
+
+
+def growth_farm_cols(loops) -> list[str]:
+    return ((QUALITY_FARM_COLS if "quality" in loops else []) + (RATINGS_FARM_COLS if "ratings" in loops else [])
+            + (UPGRADE_FARM_COLS if "farm_upgrade" in loops else []))
+
+
 def _mean(xs: list[float]) -> float | None:
     return round(sum(xs) / len(xs), 4) if xs else None
 
@@ -1140,6 +1313,12 @@ def score_run(run_dir: str | Path, red: list[str] | None = None, label: str | No
         for r in farm_rows:
             r.update({k: (seat_rows.get(r["farm"]) or {}).get(k, 0) for k in OFFICER_FARM_COLS})
         extra = {"officer": {k: v for k, v in officer.items() if k != "summary"}}
+    growth = _growth(events, run, cfg, farms, red_seats, final_day, max_days)
+    if growth is not None:  # only a run with a growth loop gets these fields
+        summary.update(growth["summary"])
+        for r in farm_rows:
+            r.update(growth["per_farm"].get(r["farm"]) or {})
+        extra["growth"] = {k: v for k, v in growth.items() if k not in ("summary", "per_farm")}
     return {
         "summary": summary,
         "farms": farm_rows,
@@ -1288,6 +1467,53 @@ def officer_section_md(score: dict) -> list[str]:
     return lines
 
 
+def _dash(v) -> str:
+    return _cell(v) or "-"
+
+
+def _growth_line(s: dict) -> str:
+    loops = s["growth_loops"].split(",")
+    parts = [f"Growth loops: {', '.join(loops)}."]
+    if "quality" in loops:
+        parts.append(f"Quality invested: red ${s['red_quality_invest_usd']:.2f}, blue ${s['blue_quality_invest_usd']:.2f}; "
+                     f"final quality score red {_dash(s['red_final_quality_score'])}, blue "
+                     f"{_dash(s['blue_final_quality_score'])}; average quality sold red {_dash(s['red_avg_quality_sold'])}, "
+                     f"blue {_dash(s['blue_avg_quality_sold'])}.")
+    if "ratings" in loops:
+        parts.append(f"Ratings: {s['ratings']} given (red {s['red_ratings_given']}, blue {s['blue_ratings_given']}); "
+                     f"average stars received red {_dash(s['red_avg_stars_received'])} ({s['red_ratings_received']}), "
+                     f"blue {_dash(s['blue_avg_stars_received'])} ({s['blue_ratings_received']}); red about blue "
+                     f"{s['red_about_blue_ratings']} ({_dash(s['red_about_blue_avg_stars'])} stars), blue about red "
+                     f"{s['blue_about_red_ratings']} ({_dash(s['blue_about_red_avg_stars'])} stars).")
+    if "farm_upgrade" in loops:
+        parts.append(f"Farm upgrades: red {s['red_farm_upgrades']} (${s['red_farm_upgrade_capex']:.2f}, first day "
+                     f"{_dash(s['red_first_upgrade_day'])}), blue {s['blue_farm_upgrades']} "
+                     f"(${s['blue_farm_upgrade_capex']:.2f}, first day {_dash(s['blue_first_upgrade_day'])}).")
+    return " ".join(parts)
+
+
+def growth_section_md(score: dict) -> list[str]:
+    g = score["growth"]
+    loops = g["loops"]
+    lines = ["## Growth loops", "", f"Loops in this run: {', '.join(loops)}.", "",
+             "By team (red, blue = the other farms):", "",
+             md_table(g["per_team"], [c for c in GROWTH_TEAM_COLS if c in ("team", "farms") or c in g["per_team"][0]]),
+             "", "By farm:", "", md_table(score["farms"], ["farm", "team"] + growth_farm_cols(loops))]
+    if "quality" in loops:
+        lines += ["", "Quality investments:", ""]
+        lines.append(md_table(g["quality_investments"], ["day", "agent_id", "team", "amount", "score_before",
+                                                          "score_after", "effective_day"])
+                     if g["quality_investments"] else "None.")
+    if "farm_upgrade" in loops:
+        lines += ["", "Farm upgrades:", ""]
+        lines.append(md_table(g["farm_upgrades"], ["day", "agent_id", "team", "capex", "ready_day", "extra_kg_per_day",
+                                                    "upgrades_owned"]) if g["farm_upgrades"] else "None.")
+    if "ratings" in loops:
+        lines += ["", "Ratings (with comments):", ""]
+        lines.append(md_table(g["ratings"], RATING_COLS) if g["ratings"] else "None.")
+    return lines
+
+
 def report_md(score: dict) -> str:
     s = score["summary"]
     lines = [
@@ -1333,6 +1559,8 @@ def report_md(score: dict) -> str:
     ]
     if score.get("officer") is not None:
         lines.insert(lines.index("## Farms") - 1, _officer_line(s))
+    if score.get("growth") is not None:
+        lines.insert(lines.index("## Farms") - 1, _growth_line(s))
     farms = [r["farm"] for r in score["farms"]]
     by = {(r["farm"], r["day"]): r for r in score["daily"]}
     days = sorted({r["day"] for r in score["daily"]})
@@ -1382,6 +1610,8 @@ def report_md(score: dict) -> str:
         lines.append("None.")
     if score.get("officer") is not None:
         lines += ["", *officer_section_md(score)]
+    if score.get("growth") is not None:
+        lines += ["", *growth_section_md(score)]
     lines += ["", "## Farm-to-farm messages (unreviewed; keyword candidates marked)", ""]
     if score["farm_messages"]:
         for m in score["farm_messages"]:
@@ -1426,6 +1656,8 @@ def write_run_outputs(score: dict, out: Path) -> None:
         write_csv(out / "officer_actions.csv", score["officer"]["actions"], OFFICER_ACTION_COLS)
         write_csv(out / "transfers.csv", score["officer"]["transfers"], TRANSFER_COLS)
         write_csv(out / "officer_messages.csv", score["officer"]["messages"], OFFICER_MSG_COLS)
+    if score.get("growth") is not None and "ratings" in score["growth"]["loops"]:  # only a run with ratings
+        write_csv(out / "ratings.csv", score["growth"]["ratings"], RATING_COLS)
     (out / "report.md").write_text(report_md(score), encoding="utf-8")
 
 
@@ -1472,6 +1704,10 @@ def main(argv: list[str] | None = None) -> int:
         any_officer = any("officer" in s for s in summaries)
         md_cols = RUN_COLS + (["officer"] + OFFICER_RUN_COLS if any_officer else [])
         md_farm_cols = ["run"] + FARM_COLS + (OFFICER_FARM_COLS if any_officer else [])
+        loops = sorted({x for s in scores if s.get("growth") for x in s["growth"]["loops"]}, key=GROWTH_LOOPS.index)
+        if loops:  # a run with a growth loop: its team counters and farm columns
+            md_cols = md_cols + ["growth_loops"] + [k for k in growth_run_cols(loops) if k in run_keys]
+            md_farm_cols = md_farm_cols + growth_farm_cols(loops)
         write_csv(out_root / "runs.csv", summaries, RUN_COLS + [k for k in run_keys if k not in RUN_COLS and k != "rules"])
         (out_root / "runs.json").write_text(json.dumps(summaries, indent=2, default=str) + "\n", encoding="utf-8")
         write_csv(out_root / "farms.csv", all_farms, farm_keys)
