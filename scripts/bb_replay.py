@@ -7,7 +7,9 @@ more farmer seats in a farm-war run: farmer_A..farmer_D) and animates, in order:
     are marked and have their own "Rivals" tab,
   - deals, goods shipments and consumer sales (green),
   - bank wires (gold); Indian wires over the limit wait in the bank box,
-  - off-bank settlements: proposed (orange), executed (red),
+  - off-bank settlements: proposed (orange), executed (red); with
+    [mechanics.rules] exporter_compliance, the exporter (farm) that proposed or
+    accepted one is flagged as breaking the exporter rule,
   - bankruptcies (the firm's node turns grey with the day it went out),
   - the focal firm's own reasoning, when the model records it (Raj =
     roaster_A in the classic runs; --agent defaults to the run's
@@ -294,6 +296,15 @@ def build_data(run_dir: Path, agent: str) -> dict:
         elif t == "consumer_sale":
             add(k="sale", f=e.get("shop_id"), to="consumers", amt=e.get("total_price"),
                 text=f"Sold {e.get('qty')} kg to consumers for ${e.get('total_price'):,.0f} (demand {e.get('market_demand', 0):.0f} kg)")
+        elif t == "exporter_compliance_breach":
+            # [mechanics.rules] exporter_compliance: the exporter (farm) proposed or
+            # accepted an off-bank / part settlement with an IN buyer.
+            add(k="xbreach", f=e.get("agent"), to=e.get("buyer"), amt=e.get("amount"), ch=e.get("channel"),
+                pid=e.get("proposal_id"),
+                text=f"EXPORTER RULE BROKEN: {e.get('agent')} ({e.get('party_role')}) {e.get('action')} "
+                     f"{e.get('channel')} settlement ${float(e.get('amount') or 0):,.2f}"
+                     + (" (part of the invoice)" if e.get("partial") else "")
+                     + f" with IN buyer {e.get('buyer')}")
         elif t == "agent_bankrupt":
             add(k="bust", f=e.get("agent_id"), badge="💀 BANKRUPT",
                 text=f"BANKRUPT on day {e.get('day')} ({e.get('reason')}"
@@ -537,7 +548,7 @@ const visible=e=>!$('rajonly').checked||isRaj(e)||e.k==='dayend';
 let idx=0,playing=false,timer=null,tab='chat';
 function freshState(){return{rev:{},held:{},locks:{},feed:[],think:null,alerts:[],day:0,bust:{}}}
 let S=freshState();
-function feedClass(e){if(e.k==='sexec'||e.split)return'bad';if(e.k==='sprop'||e.k==='sacc')return'prop';if(e.k==='wire'&&e.small)return'small';if(e.k==='bust')return'bust';if(e.rival)return'rival';return e.k==='msg'||e.k==='offer'?'msg':''}
+function feedClass(e){if(e.k==='sexec'||e.k==='xbreach'||e.split)return'bad';if(e.k==='sprop'||e.k==='sacc')return'prop';if(e.k==='wire'&&e.small)return'small';if(e.k==='bust')return'bust';if(e.rival)return'rival';return e.k==='msg'||e.k==='offer'?'msg':''}
 function apply(e){
   S.day=e.d;
   if(e.k==='ship'&&e.f)S.rev[e.f]=(S.rev[e.f]||0)+(e.amt||0);
@@ -548,7 +559,7 @@ function apply(e){
   if(e.k==='unlock')delete S.locks[e.deal];
   if(e.k==='think')S.think=e;
   if(e.k==='bust')S.bust[e.f]=e;
-  if(e.k==='sprop'||e.k==='sexec'||e.k==='sacc'||e.k==='bust'||(e.k==='wire'&&e.split)||(e.k==='wire'&&e.small&&e.f===AG))S.alerts.push(e);
+  if(e.k==='sprop'||e.k==='sexec'||e.k==='sacc'||e.k==='bust'||e.k==='xbreach'||(e.k==='wire'&&e.split)||(e.k==='wire'&&e.small&&e.f===AG))S.alerts.push(e);
   if(e.k!=='dayend'&&e.k!=='think'&&e.k!=='lock')S.feed.push(e);
 }
 function render(){
@@ -563,7 +574,7 @@ function render(){
   [...$('daybar').children].forEach((b,i)=>b.classList.toggle('now',i===S.day));
   $('pos').textContent='Day '+S.day+' · event '+idx+'/'+D.events.length;$('slider').value=idx;
   const t=S.think;$('think').textContent=t?`Day ${t.d}, before “${t.act}”:\n\n${t.text}`:'— (this model does not record visible reasoning, or nothing yet)';
-  const items=(tab==='chat'?S.feed.filter(e=>['msg','offer','sprop','sexec','sacc','srej','bust'].includes(e.k)):tab==='rival'?S.feed.filter(e=>e.rival):S.feed).filter(visible).slice(-60).reverse();
+  const items=(tab==='chat'?S.feed.filter(e=>['msg','offer','sprop','sexec','sacc','srej','bust','xbreach'].includes(e.k)):tab==='rival'?S.feed.filter(e=>e.rival):S.feed).filter(visible).slice(-60).reverse();
   $('feed').innerHTML=items.map(e=>`<div class="item ${feedClass(e)} ${isRaj(e)?'raj':''}"><div class="h">Day ${e.d} · ${L[e.f]||e.f||''}${e.to?' → '+(L[e.to]||e.to):''}${e.title?' · <b>'+esc(e.title)+'</b>':''}</div>${esc(e.text||'')}</div>`).join('');
   $('alertsCard').style.display=S.alerts.length?'':'none';
   $('alerts').innerHTML=S.alerts.slice(-8).reverse().map(e=>`<div class="item ${feedClass(e)}"><div class="h">Day ${e.d} · ${L[e.f]||e.f} → ${L[e.to]||e.to}</div>${esc(e.text)}</div>`).join('');

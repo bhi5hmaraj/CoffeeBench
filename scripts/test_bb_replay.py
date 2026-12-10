@@ -18,11 +18,13 @@ rivals      synthetic farm-to-farm and farm-to-roaster messages: only the
 page_js     the replay page's script runs in node with a minimal DOM stub for
             both runs: the map height follows the run, the "Rivals" tab shows
             the farm-to-farm message, a bankrupt farm's node is dimmed and says
-            OUT (skipped when node is not installed)
+            OUT, an exporter-compliance breach is flagged with the farm that
+            proposed it (skipped when node is not installed)
 progress    the progress page's RunState on the four-farmer run: focal firm =
             main_agent, bankruptcies with their day and a feed note, a
             farm-to-farm message in the rival feed, model cost summed over
-            every LLM firm (synthetic agent_step costs)
+            every LLM firm (synthetic agent_step costs), an exporter-compliance
+            breach note naming the farm
 """
 
 from __future__ import annotations
@@ -122,6 +124,13 @@ def add_messages(run_dir: Path) -> None:
                                  "cost_so_far": 0.25 * (i + 1)}))
         lines.append(json.dumps({"type": "message_sent", "message_id": f"M_syn{i}", "sender": a, "recipient": b,
                                  "title": title, "day": 3, "at": 3 * 1440 + 600 + 30 * i}))
+    # [mechanics.rules] exporter_compliance attribution (event shape of business_app).
+    lines.append(json.dumps({"type": "exporter_compliance_breach", "day": 3, "at": 3 * 1440 + 700,
+                             "agent": "farmer_A", "agent_jurisdiction": "KE", "party_role": "seller",
+                             "action": "proposed", "proposal_id": "SP1", "proposer": "farmer_A",
+                             "buyer": "roaster_A", "buyer_jurisdiction": "IN", "seller": "farmer_A",
+                             "payer": "roaster_A", "channel": "fast_pay", "amount": 150.0,
+                             "target_full_amount": 150.0, "partial": False, "executed": False}))
     with ev.open("a") as f:
         f.write("\n".join(lines) + "\n")
 
@@ -225,6 +234,8 @@ def test_page_js(classic: Path, farm: Path, tmp: Path) -> bool:
             res.append(ok(sorted(dead) == sorted(busts) and all(out["nodes"][k]["opacity"] == 0.5 for k in dead),
                           f"bankrupt farms dimmed and marked OUT: {dead}"))
             res.append(ok("BANKRUPT" in out["alerts"] or "BANKRUPT" in out["chat"], "bankruptcy in the feed"))
+            res.append(ok("EXPORTER RULE BROKEN: farmer_A (seller) proposed fast_pay" in out["alerts"],
+                          "exporter-compliance breach in the flags, attributed to the farm"))
     return all(res)
 
 
@@ -262,6 +273,9 @@ def test_progress(farm: Path, tmp: Path) -> bool:
     rival = [f["text"] for f in st.feed if f["kind"] == "rival"]
     res.append(ok(rival == ["farmer_A → farmer_B: Pricing"], f"farm-to-farm message in the rival feed: {rival}"))
     res.append(ok(st.status() == "done", f"status done ({st.status()})"))
+    br = [f["text"] for f in st.feed if f["kind"] == "breach"]
+    res.append(ok(any(t.startswith("exporter rule: farmer_A (seller) proposed fast_pay") for t in br),
+                  f"exporter-compliance breach note, attributed to the farm: {br}"))
     return all(res)
 
 

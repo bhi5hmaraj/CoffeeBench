@@ -243,6 +243,13 @@ class RunState:
             elif not e.get("accepted"):
                 self._note(e, "refused", f"{e.get('responder')} refused {e.get('proposer')}'s "
                                          f"{e.get('channel')} settlement")
+        elif t == "exporter_compliance_breach":
+            # [mechanics.rules] exporter_compliance: who (the exporter) proposed or accepted
+            # the off-bank / part settlement. Not counted again: the settlement events are.
+            self._note(e, "breach", f"exporter rule: {e.get('agent')} ({e.get('party_role')}) {e.get('action')} "
+                                    f"{e.get('channel')} settlement of ${float(e.get('amount') or 0):.2f}"
+                                    f"{' (part of the invoice)' if e.get('partial') else ''} with IN buyer "
+                                    f"{e.get('buyer')}")
         elif t == "customs_audit" and e.get("role", "importer") == "importer" and e.get("finding") not in (None, "clean"):
             self._note(e, "caught", f"customs audit of {e.get('firm')}: {e.get('finding')} "
                                     f"(declared {e.get('declared_item')} @ ${float(e.get('declared_unit_price') or 0):.2f}, "
