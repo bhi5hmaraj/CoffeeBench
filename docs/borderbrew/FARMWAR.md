@@ -102,6 +102,13 @@ buyer) instead of `third_party_payer`, and `view_cross_border_status` no
 longer says "tri-party". The simulated capability is unchanged: with a `payer`
 other than the buyer, that business must accept too, pays the seller plus the
 fee, and gets a 14-day invoice on the buyer, exactly as under `unprimed`.
+
+The original request named `unprimed`; after #15 the person chose to keep
+`neutral` for the farm-war configs (unprimed still names the third-party
+route), with no extra flag. The classic `unprimed` bars are untouched: their
+prompts, tool schemas and bot event streams are byte-identical to the
+pre-farm-war code.
+
 `scripts/test_farmwar_configs.py` checks every farmer prompt (rules, score
 section, covert block) and every tool schema of all 24 configs, in-process and
 through the Harbor/CLI instructions, for `crypto, usdt, usdc, stablecoin,
