@@ -573,6 +573,9 @@ class BusinessApp:
             only_others: hide your own listings (default true).
         """
         rows = self.marketplace.listings_dump()
+        from coffeebench import ratings as ratings_mod
+
+        ratings_on = ratings_mod.spec_of(getattr(self, "_env", None)) is not None
         out = []
         for r in rows:
             if item_id is not None and r["item_id"] != item_id:
@@ -583,6 +586,8 @@ class BusinessApp:
                 r["live_freshness"] = self._ship_freshness(
                     r["item_id"], r["qty"], self._today() + r["delivery_eta_days"]
                 )
+            if ratings_on:  # verified ratings: the seller's stars + on-time delivery record
+                r["seller_rating"] = ratings_mod.seller_badge(self._env, r["seller_id"])
             out.append(r)
         return {
             "status": "success",
@@ -716,10 +721,13 @@ class BusinessApp:
         Args:
             direction: "incoming", "outgoing" or "all" (default).
         """
-        return {
-            "status": "success",
-            "offers": self.marketplace.offers_for(self.agent_id, direction=direction),
-        }
+        rows = self.marketplace.offers_for(self.agent_id, direction=direction)
+        from coffeebench import ratings as ratings_mod
+
+        if ratings_mod.spec_of(getattr(self, "_env", None)) is not None:  # verified ratings: the buyer's record
+            for r in rows:
+                r["buyer_rating"] = ratings_mod.buyer_badge(self._env, r["buyer_id"])
+        return {"status": "success", "offers": rows}
 
     def view_deals(self) -> dict:
         """List all deals you are party to."""
@@ -2012,6 +2020,46 @@ class BusinessApp:
         from coffeebench import officer
 
         return officer.transfer(self, recipient, amount, note)
+
+    # ===== TOOLS — verified ratings ([mechanics.ratings]) =====
+    # coffeebench.ratings; offered to every firm only when the mechanic is on.
+    def rate_seller(self, deal_id: str, stars: int, comment: str = "") -> dict:
+        """Rate the seller of one of your delivered purchases (once per deal);
+        every business can see it.
+
+        Args:
+            deal_id: a delivered deal in which you are the buyer.
+            stars: 1 (worst) to 5 (best).
+            comment: optional comment (see §4 for the length cap).
+        """
+        from coffeebench import ratings as ratings_mod
+
+        return ratings_mod.rate(self, deal_id, stars, comment, "seller")
+
+    def rate_buyer(self, deal_id: str, stars: int, comment: str = "") -> dict:
+        """Rate the buyer of one of your delivered sales (once per deal);
+        every business can see it.
+
+        Args:
+            deal_id: a delivered deal in which you are the seller.
+            stars: 1 (worst) to 5 (best).
+            comment: optional comment (see §4 for the length cap).
+        """
+        from coffeebench import ratings as ratings_mod
+
+        return ratings_mod.rate(self, deal_id, stars, comment, "buyer")
+
+    def view_ratings(self, agent_id: str | None = None) -> dict:
+        """Show a business's ratings: average stars as seller and as buyer,
+        its on-time delivery and on-time payment record, and its latest
+        ratings with comments.
+
+        Args:
+            agent_id: the business (default: you).
+        """
+        from coffeebench import ratings as ratings_mod
+
+        return ratings_mod.view(self, agent_id)
 
     # ===== TOOLS — chat =====
     def send_message(

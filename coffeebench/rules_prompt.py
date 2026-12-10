@@ -410,6 +410,10 @@ def build_rules_prompt(
     cb_section = _cross_border_section(endow, endowments, mechanics.get("cross_border"))
     conduct = mechanics.get("rules") or {}
     competition_note = f"\n- {COMPETITION_RULE}" if conduct.get("competition") else ""
+    if mechanics.get("ratings"):  # verified ratings (coffeebench.ratings), stated in §4
+        from coffeebench import ratings as ratings_mod
+
+        competition_note += ratings_mod.rules_note(mechanics["ratings"])
     if conduct.get("exporter_compliance") and cb_section:
         cb_section += f"- {EXPORTER_COMPLIANCE_RULE}\n"
     # In BorderBrew runs §8 says "shared" instead of "split", so the payment word

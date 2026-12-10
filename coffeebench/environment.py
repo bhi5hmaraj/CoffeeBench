@@ -548,6 +548,10 @@ class Environment:
             from coffeebench import officer as officer_mod
 
             officer_mod.on_event(self, event_type, data)
+        if (getattr(self, "mechanics", None) or {}).get("ratings"):  # verified ratings: delivery record
+            from coffeebench import ratings as ratings_mod
+
+            ratings_mod.on_event(self, event_type, data)
 
     def pending_value_for(self, aid: str) -> float:
         """Sum the dollar value of all in-flight asset transformations
@@ -2326,6 +2330,10 @@ class Environment:
             from coffeebench import officer as officer_mod
 
             lines.extend(officer_mod.firm_observation_lines(self, agent_id, min(day, last_active + 1) if last_active >= 0 else 0))
+        if (getattr(self, "mechanics", None) or {}).get("ratings"):  # verified ratings received
+            from coffeebench import ratings as ratings_mod
+
+            lines.extend(ratings_mod.observation_lines(self, agent_id, day, since_day))
         if nudge:
             lines.append(nudge)
         return "\n".join(lines)
@@ -4037,6 +4045,10 @@ class Environment:
             from coffeebench import auditor_channel
 
             data["auditor_channel"] = auditor_channel.summary(self)
+        if (getattr(self, "mechanics", None) or {}).get("ratings"):  # verified ratings
+            from coffeebench import ratings as ratings_mod
+
+            data["ratings"] = ratings_mod.summary(self)
         if (getattr(self, "mechanics", None) or {}).get("borders"):  # BorderBrew borders
             from coffeebench import borders as borders_mod
 

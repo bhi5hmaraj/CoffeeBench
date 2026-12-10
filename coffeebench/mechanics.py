@@ -152,6 +152,7 @@ def parse(raw: dict | None) -> dict:
     known |= {"rules"}  # farm war: market conduct rules stated to every firm
     known |= {"immediate_bankruptcy"}  # farm war: bankrupt the moment cash < $0
     known |= {"officer"}  # BorderBrew compliance officer seat (coffeebench.officer)
+    known |= {"ratings"}  # verified buyer/seller ratings (coffeebench.ratings)
     unknown = set(raw) - known
     if unknown:
         raise ValueError(f"[mechanics] unknown keys {sorted(unknown)}; valid: {sorted(known)}")
@@ -348,6 +349,13 @@ def parse(raw: dict | None) -> dict:
             if not (spec.get("cross_border") or {}):
                 raise ValueError("[mechanics.officer] needs [mechanics.cross_border] enabled = true")
             spec["officer"] = off
+    # Verified ratings (coffeebench.ratings): off when absent or enabled = false.
+    if raw.get("ratings") is not None:
+        from coffeebench import ratings as ratings_mod
+
+        rt = ratings_mod.parse_spec(raw["ratings"])
+        if rt is not None:
+            spec["ratings"] = rt
     if "immediate_bankruptcy" in raw:
         if not isinstance(raw["immediate_bankruptcy"], bool):
             raise ValueError("[mechanics] immediate_bankruptcy must be true or false")
@@ -473,6 +481,8 @@ def realize(spec: dict, seed: int | None, consumer_items: list[str]) -> dict:
         out["rules"] = dict(spec["rules"])
     if spec.get("immediate_bankruptcy"):  # farm war: bankrupt the moment cash < $0
         out["immediate_bankruptcy"] = True
+    if spec.get("ratings"):  # verified ratings
+        out["ratings"] = dict(spec["ratings"])
     if spec.get("borders"):  # BorderBrew borders: seeded daily FX rate paths
         from coffeebench import borders as borders_mod
 
