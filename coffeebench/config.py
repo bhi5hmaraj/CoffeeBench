@@ -27,6 +27,9 @@ class RunConfig:
     # Empty = [main_agent]. Head-to-head ("Arena") configs list both evaluated
     # seats so the stop rule is symmetric under a seat swap.
     early_stop_agents: list[str] = field(default_factory=list)
+    # [run] early_stop = false: no bankruptcy ends the run early (not even the
+    # main agent's). Default true = the main_agent / early_stop_agents rule.
+    early_stop: bool = True
     # agent_id -> model_id
     models: dict[str, str] = field(default_factory=dict)
     # env-constant overrides (only keys that are set will override defaults).
@@ -95,6 +98,7 @@ class RunConfig:
             background=dict(data.get("background") or {}),
             main_agent=str(main_agent_raw) if main_agent_raw else None,
             early_stop_agents=[str(a) for a in (run.get("early_stop_agents") or [])],
+            early_stop=bool(run.get("early_stop", True)),
             source_path=str(path),
         )
 
@@ -124,6 +128,10 @@ class RunConfig:
           - delivery_delay_prob, delivery_loss_prob
           - p_res (sets coffee items' retail_reservation_price — applied at item-build time)
           - initial_cash (every agent's starting cash; default main.INITIAL_CASH)
+          - initial_cash_by_role (table {role = cash}; overrides initial_cash for
+            the roles it names, e.g. {farmer = 500, roaster = 50000})
+          - n_farmers (number of identical farmer seats farmer_A, farmer_B, ...;
+            default 2; extra seats are KE farms under cross_border)
         """
         if not self.economy:
             return
@@ -177,9 +185,10 @@ class RunConfig:
                 env_mod.ROAST_RECIPES["green_coffee_kg"][field] = caster(value)
                 continue
             if key not in mapping:
-                # `p_res` / `initial_cash` are handled by main._seed_world
+                # `p_res` / `initial_cash` / `initial_cash_by_role` / `n_farmers`
+                # are handled by main._seed_world
                 # (read from `economy` directly); other unknowns are warnings.
-                if key not in ("p_res", "initial_cash"):
+                if key not in ("p_res", "initial_cash", "initial_cash_by_role", "n_farmers"):
                     print(f"[config] WARN: unknown economy key '{key}' (ignored)")
                 continue
             attr, caster = mapping[key]

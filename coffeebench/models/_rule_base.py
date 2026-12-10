@@ -144,7 +144,7 @@ class RuleAgentBase:
         m = re.search(r"^# CoffeeBench — .*\(`(\w+)`, (\w+)\)", text, re.M)
         self.me = m.group(1) if m else None
         self.others_by_role = {}
-        m = re.search(r"The other five are run by [^:]*: ([^\n]*?)\. The simulation", text)
+        m = re.search(r"The other \w+ are run by [^:]*: ([^\n]*?)\. The simulation", text)
         for aid, role in re.findall(r"(\w+) \((\w+)\)", m.group(1) if m else ""):
             self.others_by_role.setdefault(role, []).append(aid)
         m = re.search(r"The simulation lasts (\d+) days", text)

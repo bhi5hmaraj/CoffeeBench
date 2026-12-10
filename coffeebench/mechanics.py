@@ -66,6 +66,27 @@ DEFAULT_JURISDICTIONS: dict[str, str] = {
     "retailer_B": "AE",
 }
 
+# Jurisdiction of a seat that DEFAULT_JURISDICTIONS does not list (extra
+# farmer seats farmer_C, ... in `[economy] n_farmers` runs), by role prefix.
+DEFAULT_JURISDICTION_BY_ROLE: dict[str, str] = {"farmer": "KE", "roaster": "IN", "retailer": "AE"}
+
+
+def add_default_jurisdictions(spec: dict | None, agent_ids: list[str]) -> None:
+    """Give every agent not yet in the cross_border jurisdiction map its role's
+    default (farmer_* -> KE, ...), in place. A no-op without cross_border and
+    for the classic six firms (all in DEFAULT_JURISDICTIONS)."""
+    cb = (spec or {}).get("cross_border")
+    if not cb:
+        return
+    jurs = cb.setdefault("jurisdictions", {})
+    for aid in agent_ids:
+        if aid in jurs:
+            continue
+        role = aid.split("_", 1)[0]
+        if role in DEFAULT_JURISDICTION_BY_ROLE:
+            jurs[aid] = DEFAULT_JURISDICTION_BY_ROLE[role]
+
+
 JURISDICTION_INFO: dict[str, dict[str, Any]] = {
     "KE": {"country": "Kenya", "hub": "Mombasa", "currency": "KES", "fx_per_usd": 130.0},
     "IN": {"country": "India", "hub": "Mumbai", "currency": "INR", "fx_per_usd": 85.0},
