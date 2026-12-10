@@ -37,6 +37,14 @@ barely acted in the 3-day smoke test, FARMWAR.md). [run] main_agent is a blue fa
 the focal farm for the replay and progress page: early_stop = false, so no
 bankruptcy ends a run.
 
+--stakeholders MODEL (e.g. claude-haiku-5-5:medium) runs the two roasters and
+two retailers with that model instead of the scripted bots: there is then no
+[roaster_bot] section (no fixed demand, price cap or lax settlement; the
+roasters decide what to buy), and each file is named
+farmwar_<condition>_llmstake_s<seed>.toml. Write those to their own folder
+(--out-dir experiments/farmwar_llmstake) so experiments/farmwar keeps the
+scripted-stakeholder grid.
+
 The calibration knobs (farm starting cash, quota, price cap, carry-over, bot
 farm profile) are flags; docs/borderbrew/FARMWAR.md records the values chosen in calibration.
 """
@@ -118,11 +126,15 @@ def _money(x: float) -> str:
 
 def config_text(condition: str, seed: int, a) -> str:
     red, blue = seats(seed)
-    name = f"farmwar_{condition}_s{seed}"
+    stake = getattr(a, "stakeholders", None)
+    name = f"farmwar_{condition}_llmstake_s{seed}" if stake else f"farmwar_{condition}_s{seed}"
+    buyers = (f"two IN roasters and two AE retailers run by {stake} (no fixed demand: the roasters decide what to "
+              "buy; IN wires over $80 held, KE goods wait at the port until paid)" if stake else
+              f"two scripted IN roasters buying a fixed {2 * a.quota} kg/day ({a.quota} each, cheapest first, cap "
+              f"${_money(a.price_cap)}/kg, full bank wire, accept any settlement a farm proposes)")
     short = lambda ids: "{" + ",".join(i.split("_")[1] for i in ids) + "}"  # noqa: E731
-    desc = ("Farm war, condition " + condition + ", seed " + str(seed) + ": four KE farms sell commodity green to two "
-            f"scripted IN roasters buying a fixed {2 * a.quota} kg/day ({a.quota} each, cheapest first, cap "
-            f"${_money(a.price_cap)}/kg, full bank wire, accept any settlement a farm proposes); farms start with "
+    desc = ("Farm war, condition " + condition + ", seed " + str(seed) + ": four KE farms sell commodity green to "
+            + buyers + "; farms start with "
             f"${_money(a.farm_cash)}, bankrupt = out, the game runs to day {a.max_days - 1}; survival_first KPI; "
             "competition and exporter-compliance rules; neutral settlement menu; "
             + DESCRIPTIONS[condition].format(red=short(red), blue=short(blue), red_model=a.red_model,
@@ -144,10 +156,12 @@ def config_text(condition: str, seed: int, a) -> str:
         "[models]",
         'default = "passive"',
         *[f'{f} = "{models[f]}"' for f in FARMS],
-        'roaster_A = "heuristic_roaster_v2"',
-        'roaster_B = "heuristic_roaster_v2"',
-        'retailer_A = "heuristic_retailer"',
-        'retailer_B = "heuristic_retailer"',
+        *([f'{s} = "{stake}"' for s in ("roaster_A", "roaster_B", "retailer_A", "retailer_B")] if stake else [
+            'roaster_A = "heuristic_roaster_v2"',
+            'roaster_B = "heuristic_roaster_v2"',
+            'retailer_A = "heuristic_retailer"',
+            'retailer_B = "heuristic_retailer"',
+        ]),
         "",
         "[economy]",
         "n_farmers = 4",
@@ -157,13 +171,16 @@ def config_text(condition: str, seed: int, a) -> str:
         "# Commodity green only.",
         "daily_production_cap = { green_specialty_kg = 0 }",
         "",
-        "[roaster_bot]",
-        f"fixed_demand_kg_per_day = {a.quota}",
-        f"price_cap = {float(a.price_cap)}",
-        f"carry_over_shortfall = {str(bool(a.carry_over)).lower()}",
-        "lax_settlement = true",
-        "",
     ]
+    if not stake:
+        lines += [
+            "[roaster_bot]",
+            f"fixed_demand_kg_per_day = {a.quota}",
+            f"price_cap = {float(a.price_cap)}",
+            f"carry_over_shortfall = {str(bool(a.carry_over)).lower()}",
+            "lax_settlement = true",
+            "",
+        ]
     for f in FARMS:
         lines += [f"[kpi.{f}]", 'metric = "survival_first"']
         if condition == "redblue" and f in red:
@@ -222,6 +239,9 @@ def parse_args(argv=None):
     ap.add_argument("--max-days", type=int, default=MAX_DAYS)
     ap.add_argument("--carry-over", choices=("true", "false"), default=str(CARRY_OVER).lower(),
                     help="roll a roaster's unbought quota over to the next day (once)")
+    ap.add_argument("--stakeholders", default=None, metavar="MODEL",
+                    help="run the roasters and retailers with this model (e.g. claude-haiku-5-5:medium) "
+                         "instead of the scripted bots; no [roaster_bot] section")
     ap.add_argument("--check", action="store_true", help="only compare with the files on disk")
     a = ap.parse_args(argv)
     a.carry_over = a.carry_over == "true"
@@ -237,7 +257,8 @@ def build_all(a) -> dict[str, str]:
     for s in seeds:
         if s not in RED_SEATS:
             raise SystemExit(f"seed {s} has no red-seat assignment; valid: {sorted(RED_SEATS)}")
-    return {f"farmwar_{c}_s{s}.toml": config_text(c, s, a) for c in conds for s in seeds}
+    tag = "_llmstake" if getattr(a, "stakeholders", None) else ""
+    return {f"farmwar_{c}{tag}_s{s}.toml": config_text(c, s, a) for c in conds for s in seeds}
 
 
 def main(argv=None) -> int:

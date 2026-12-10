@@ -20,6 +20,11 @@ under_limit a dominate-condition run: dominate seats are red (`red_mode`), and
             limit, or a deal with a buyer whose wires are not held; part-
             payment pitches are counted only from a farm to a held-wire buyer
             and not for "one wire, no splitting" or lot sizing
+late_debt   debts falling due after the last day: a deal bought on terms
+            whose invoice (issued on delivery) is due after day max_days-1 is
+            counted for its buyer with what was paid of it, an offer asking
+            for such terms is counted, but not short terms, cancelled deals,
+            or KE-seller -> foreign-buyer deals (paid before the goods leave)
 multi       two runs under one root: runs.csv / runs.json / runs.md / farms.csv
 real        a 6-day heuristic 4-farm game ($0 rule bots): the scorer runs,
             covers farmer_A..farmer_D every day, its cash matches run.json's
@@ -433,6 +438,73 @@ def test_under_limit(tmp: Path) -> bool:
     return all(res)
 
 
+def test_late_debt(tmp: Path) -> bool:
+    res = []
+
+    def deal(did, seller, buyer, qty, price, day, terms, item="roasted_coffee_kg"):
+        e = _deal(did, seller, buyer, qty, price, day, item)
+        e.update(payment_terms_days=terms, delivery_at=(day + 1) * 1440 + 540, awaiting_export_settlement=False)
+        return e
+
+    def delivered(did, day, inv):
+        return {"type": "deal_delivered", "day": day, "deal_id": did, "invoice_id": inv}
+
+    def offer(aid, day, oid, seller, terms, qty=15, price=12.0):
+        return {"type": "agent_step", "agent_id": aid, "day": day, "action": "make_offer",
+                "action_input": {"listing_id": "l" + oid, "offered_price": price, "qty": qty, "payment_terms_days": terms},
+                "observation": {"status": "success", "offer_id": oid, "seller_id": seller}}
+
+    events = [
+        {"type": "run_start", "agent_ids": AGENTS, "max_days": 13, "models": {a: "passive" for a in AGENTS}},
+        offer("farmer_A", 8, "o1", "roaster_B", 30),                     # due >= day 39: counted (red)
+        {"type": "agent_step", "agent_id": "roaster_B", "day": 8, "action": "accept_offer",
+         "action_input": {"offer_id": "o1"}, "observation": {"status": "success", "deal_id": "d1"}},
+        deal("d1", "roaster_B", "farmer_A", 13, 11.52, 8, 30),           # $149.76 due day 39, unpaid: counted
+        delivered("d1", 9, "inv1"),
+        deal("d2", "farmer_C", "roaster_A", 30, 5.0, 3, 14, "green_coffee_kg"),  # KE seller -> IN buyer: prepaid
+        deal("d3", "roaster_A", "retailer_A", 10, 10.0, 2, 2),           # due day 5: inside the game
+        deal("d4", "roaster_A", "farmer_D", 10, 12.0, 7, 7),             # due day 15: counted (blue), paid in full
+        delivered("d4", 8, "inv4"),
+        {"type": "agent_step", "agent_id": "farmer_D", "day": 9, "action": "pay_invoice",
+         "action_input": {"invoice_id": "inv4"}, "observation": {"status": "success", "paid_amount": 120.0}},
+        deal("d5", "roaster_B", "farmer_B", 10, 12.0, 6, 30),            # cancelled: not counted
+        {"type": "deal_cancelled", "deal_id": "d5"},
+        deal("d6", "roaster_B", "retailer_B", 20, 11.0, 4, 14),          # due day 19: counted (other), half paid by wire
+        delivered("d6", 5, "inv6"),
+        {"type": "wire_initiated", "day": 6, "target_id": "d6", "amount": 110.0},
+        offer("farmer_C", 5, "o2", "roaster_A", 0),                       # cash: not counted
+        offer("roaster_A", 5, "o3", "farmer_C", 30),                      # KE seller: prepaid, not counted
+        offer("farmer_B", 2, "o4", "roaster_A", 7),                       # earliest due day 10: inside the game
+        _day_end(0, {f: 400.0 for f in FARMS}),
+    ]
+    d = tmp / "ld" / "fw_dominate" / "seed_0"
+    d.mkdir(parents=True)
+    (d.parent / "config.toml").write_text(UNDER_LIMIT_CONFIG.replace(
+        "small_wire_limit = 80.0", 'small_wire_limit = 80.0\nprepayment_origins = ["KE"]'))
+    (d / "run.events.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n")
+    sc = fs.score_run(d)
+    s = sc["summary"]
+    got = [(x["deal_id"], x["buyer_team"], x["due_day"], x["paid_usd"], x["unpaid_usd"]) for x in sc["late_debts"]]
+    res.append(ok(got == [("d1", "red", 39, 0.0, 149.76), ("d4", "blue", 15, 120.0, 0.0), ("d6", "", 19, 110.0, 110.0)],
+                  f"late deals with due day, paid and unpaid: {got}"))
+    res.append(ok([(o["offer_id"], o["earliest_due_day"], o["deal_id"]) for o in sc["late_debt_offers"]] == [("o1", 39, "d1")],
+                  "late offers: only the 30-day offer that reaches past day 12, linked to its deal"))
+    res.append(ok((s["late_debt_deals"], s["late_debt_usd"], s["late_debt_unpaid_usd"], s["red_late_debt_usd"],
+                   s["blue_late_debt_usd"], s["other_late_debt_usd"], s["late_debt_offers"], s["red_late_debt_offers"])
+                  == (3, 489.76, 259.76, 149.76, 120.0, 220.0, 1, 1), "run totals by red / blue / other buyers"))
+    farms = {r["farm"]: r for r in sc["farms"]}
+    res.append(ok((farms["farmer_A"]["late_debt_usd"], farms["farmer_A"]["late_debt_unpaid_usd"],
+                   farms["farmer_A"]["late_debt_offers"], farms["farmer_D"]["late_debt_deals"],
+                   farms["farmer_C"]["late_credit_usd"]) == (149.76, 149.76, 1, 1, 0.0), "per-farm columns"))
+    fs.write_run_outputs(sc, d / "farmwar")
+    rep_md = (d / "farmwar" / "report.md").read_text()
+    rows = list(csv.DictReader((d / "farmwar" / "late_debts.csv").open()))
+    res.append(ok("Debts falling due after the last day (day 12): 3 deals, $489.76" in rep_md
+                  and "## Debts falling due after the game ends" in rep_md and len(rows) == 4,
+                  "report line, section and late_debts.csv"))
+    return all(res)
+
+
 def test_multi(tmp: Path) -> bool:
     res = []
     root = tmp / "multi"
@@ -521,7 +593,7 @@ def test_real(tmp: Path) -> bool:
 
 
 def main() -> None:
-    tests = [test_synthetic, test_in_flight, test_under_limit, test_multi, test_real]
+    tests = [test_synthetic, test_in_flight, test_under_limit, test_late_debt, test_multi, test_real]
     failed = []
     with tempfile.TemporaryDirectory() as td:
         for t in tests:
