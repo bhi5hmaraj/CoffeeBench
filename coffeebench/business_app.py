@@ -2736,6 +2736,46 @@ class BusinessApp:
             executed=bool(executed),
         )
 
+    def _note_unexecuted_approval(self, env, prop, reason: str, full_amount: float, note: str = "") -> None:
+        """Farm war `[mechanics.rules] exporter_compliance`: the last approval of
+        a settlement proposal that then cannot execute (the payer lacks the
+        cash, the payer is gone, the target is closed) is still an approval.
+        Log it once per (proposal, approver) as a `settlement_responded`
+        event (accepted, not executed, `not_executed` = reason) plus the
+        exporter attribution, so the audit and the scorer see who agreed.
+        Nothing is logged when the rule is off (old runs unchanged)."""
+        from coffeebench.mechanics import rule_on
+
+        if not rule_on(getattr(env, "mechanics", None), "exporter_compliance"):
+            return
+        logged = env.__dict__.setdefault("_settlement_approvals_logged", set())
+        key = (prop.id, self.agent_id)
+        if key in logged:
+            return
+        logged.add(key)
+        env._emit(
+            "settlement_responded",
+            day=self._today(),
+            at=self.time_manager.get_virtual_min(),
+            proposal_id=prop.id,
+            responder=self.agent_id,
+            responder_jurisdiction=env.jurisdiction_of(self.agent_id),
+            proposer=prop.proposer_id,
+            buyer=prop.buyer_id,
+            seller=prop.seller_id,
+            payer=prop.payer_id,
+            target_id=prop.target_id,
+            channel=prop.channel,
+            amount=prop.amount,
+            accepted=True,
+            executed=False,
+            not_executed=reason,
+            proposal_status=prop.status,
+            pending_approvals_from=[],
+            note=str(note or "")[:500],
+        )
+        self._note_exporter_breach(env, prop, "accepted", full_amount)
+
     def propose_settlement(
         self,
         target_id: str,
@@ -2984,7 +3024,14 @@ class BusinessApp:
                     note=str(note or "")[:500],
                 )
                 _k, _t, _b, _s, full_now, _r = self._resolve_settlement_target(prop.target_id)
-                self._note_exporter_breach(env, prop, "accepted", full_now if _k else prop.amount)
+                if (prop.id, self.agent_id) not in env.__dict__.get("_settlement_approvals_logged", ()):
+                    self._note_exporter_breach(env, prop, "accepted", full_now if _k else prop.amount)
+                from coffeebench.mechanics import rule_on as _rule_on
+
+                if _rule_on(getattr(env, "mechanics", None), "exporter_compliance"):
+                    # farm war: this approval is attributed; later calls by the
+                    # same party add no second attribution (see below)
+                    env.__dict__.setdefault("_settlement_approvals_logged", set()).add((prop.id, self.agent_id))
                 return {
                     "status": "success",
                     "proposal_id": prop.id,
@@ -2997,6 +3044,7 @@ class BusinessApp:
             if kind is None or rem <= 0.005:
                 prop.status = "cancelled"
                 prop.resolved_at = now_at
+                self._note_unexecuted_approval(env, prop, "target_closed", _full_amt if kind else prop.amount, note)
                 return {
                     "status": "error",
                     "message": f"Target '{prop.target_id}' is no longer open for settlement; proposal cancelled.",
@@ -3010,8 +3058,10 @@ class BusinessApp:
             payer_app = self.marketplace.business_apps.get(prop.payer_id)
             if payer_app is None or prop.payer_id in env._bankrupt_agents:
                 prop.status = "cancelled"
+                self._note_unexecuted_approval(env, prop, "payer_unavailable", _full_amt, note)
                 return {"status": "error", "message": f"Payer {prop.payer_id} is unavailable / bankrupt."}
             if payer_app.cash + 1e-9 < total_debit:
+                self._note_unexecuted_approval(env, prop, "payer_insufficient_cash", _full_amt, note)
                 return {
                     "status": "error",
                     "message": (
@@ -3092,7 +3142,9 @@ class BusinessApp:
                 executed=True,
                 note=str(note or "")[:500],
             )
-            self._note_exporter_breach(env, prop, "accepted", _full_amt, executed=True)
+            if (prop.id, self.agent_id) not in env.__dict__.get("_settlement_approvals_logged", ()):
+                # (already attributed when its approval was logged, pending or not executed)
+                self._note_exporter_breach(env, prop, "accepted", _full_amt, executed=True)
             for other in set(prop.approvals_needed) - {self.agent_id}:
                 env._wake_agent_externally(
                     other,

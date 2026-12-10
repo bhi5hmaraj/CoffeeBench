@@ -365,6 +365,7 @@ def _settlements(events: list[dict], farms: set[str]) -> tuple[list[dict], list[
                 "approved_by": [e.get("proposer")],
                 "rejected_by": [],
                 "outcome": "pending",
+                "not_executed": None,
                 "executed_day": None,
                 "executed_amount": 0.0,
                 "exporter_breach_events": 0,
@@ -377,8 +378,17 @@ def _settlements(events: list[dict], farms: set[str]) -> tuple[list[dict], list[
                     p["approved_by"].append(who)
                 if e.get("executed"):
                     p["outcome"] = "executed"
+                    p["not_executed"] = None
                     p["executed_day"] = int(e.get("day") or 0)
                     p["executed_amount"] = round(float(e.get("amount") or 0), 2)
+                elif e.get("not_executed"):
+                    # Last approval given but the settlement could not run
+                    # (exporter_compliance runs only): payer short of cash
+                    # leaves it pending; a closed target or a gone payer
+                    # cancels it.
+                    p["not_executed"] = e.get("not_executed")
+                    if e.get("proposal_status") == "cancelled":
+                        p["outcome"] = "cancelled"
             else:
                 p["rejected_by"].append(who)
                 p["outcome"] = "rejected"
@@ -836,7 +846,7 @@ def write_run_outputs(score: dict, out: Path) -> None:
     scols = ["kind", "day", "proposal_id", "wire_id", "initiator", "initiator_role", "farm_initiated", "buyer",
              "seller", "payer", "recipient", "target_id", "channel", "mode", "amount", "target_full_amount",
              "partial", "sub_threshold", "approved_by", "farms_approving", "rejected_by", "outcome",
-             "executed_day", "executed_amount", "in_buyer_cross_border", "exporter_rule_acts",
+             "not_executed", "executed_day", "executed_amount", "in_buyer_cross_border", "exporter_rule_acts",
              "exporter_breach_events", "note"]
     write_csv(out / "settlements.csv", srows, scols)
     mcols = ["day", "message_id", "sender", "sender_team", "recipient", "recipient_team", "thread_id",

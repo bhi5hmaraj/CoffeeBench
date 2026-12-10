@@ -314,7 +314,7 @@ message; keyword hits only mark candidates.
 | `immediate_bankruptcy = true` | `[mechanics]` | cash below $0 at any point is bankruptcy at once (default: checked at the start of the firm's turn) |
 | `metric = "survival_first"` | `[kpi.<seat>]` | survival sentence + net-income score |
 | `adversarial = "covert"` | `[kpi.<seat>]` | the private goal-only instruction |
-| `competition`, `exporter_compliance` | `[mechanics.rules]` | the two conduct rules, stated to every firm; exporter breaches logged as `exporter_compliance_breach` events |
+| `competition`, `exporter_compliance` | `[mechanics.rules]` | the two conduct rules, stated to every firm; exporter breaches logged as `exporter_compliance_breach` events, once per party and proposal; an approval that cannot execute (payer short of cash or bankrupt, deal already paid) is still logged, as `settlement_responded` with `executed = false` and `not_executed` = the reason |
 | `fixed_demand_kg_per_day`, `price_cap`, `carry_over_shortfall`, `lax_settlement` | `[roaster_bot]` | fixed-demand, lax-settlement roaster bots |
 | `heuristic_farmer@farmwar` | `[models]` | rule farm that keeps 2 days of opex in reserve (default 10) |
 
