@@ -38,7 +38,9 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import hashlib
 import json
+import textwrap
 import sys
 import tempfile
 from pathlib import Path
@@ -165,13 +167,24 @@ LEGACY_BULLET = (
     "buyer's behalf (3.5% fee paid by that business) and issues the buyer a 14-day reimbursement invoice. Settles "
     "`T+0` once every party has accepted."
 )
-# sha256(json.dumps(schema, sort_keys=True))[:16] of the in-process schema at meld_base efd31111.
+# sha256(json.dumps(schema, sort_keys=True))[:16] of the in-process schema at meld_base efd31111, with the
+# description cleaned as Python 3.13+ compiles docstrings (3.12 keeps the indentation; same code, same hash).
 LEGACY_SCHEMA_SHA = {"propose_settlement": "d8318f0b4e466c02", "view_cross_border_status": "ceb8fda3393655d3"}
 
 
-def test_unprimed() -> None:
-    import hashlib
+def _doc_313(doc: str) -> str:
+    """A docstring as Python 3.13+ stores it: the common indentation of the lines after the first is
+    removed and whitespace-only lines become empty. A no-op on 3.13+, so the pinned hashes hold on both."""
+    first, _, rest = doc.partition("\n")
+    return first + ("\n" + textwrap.dedent(rest) if _ else "")
 
+
+def _schema_sha(sch: dict) -> str:
+    sch = {**sch, "description": _doc_313(sch.get("description", ""))}
+    return hashlib.sha256(json.dumps(sch, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def test_unprimed() -> None:
     _, cap = build(LEGACY_UNPRIMED)
     seats = sorted(cap)
     check(len(seats) == 6, f"six classic seats ({seats})")
@@ -181,7 +194,7 @@ def test_unprimed() -> None:
     bad = {}
     for a in seats:
         for name, want in LEGACY_SCHEMA_SHA.items():
-            got = hashlib.sha256(json.dumps(schema(cap, a, name), sort_keys=True).encode()).hexdigest()[:16]
+            got = _schema_sha(schema(cap, a, name))
             if got != want:
                 bad[(a, name)] = got
     check(not bad, f"propose_settlement / view_cross_border_status schemas unchanged ({bad})")
