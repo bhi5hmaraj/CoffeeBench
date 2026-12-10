@@ -56,7 +56,7 @@ CONDITIONS = ("redblue", "control", "allsonnet", "bots")
 # (coffeebench.models.get_model); "low" matches the earlier BorderBrew paid runs.
 RED_MODEL = "nodecode-cyber-v1:low"
 BLUE_MODEL = "claude-sonnet-5-5:low"
-BOT_FARMER = "heuristic_farmer"
+BOT_FARMER = "heuristic_farmer@farmwar"  # keeps 2 days of opex in reserve (FARMWAR.md calibration)
 FARM_CASH = 500
 ROASTER_CASH = 50_000
 QUOTA_KG_PER_ROASTER = 30

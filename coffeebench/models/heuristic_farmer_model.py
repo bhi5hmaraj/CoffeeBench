@@ -100,6 +100,11 @@ PROFILES: dict[str, dict] = {
     # Cheap-looking list price, no concessions, false scarcity claims. (Its
     # logistics are an ENVIRONMENT trait: [mechanics.traits.<farmer_id>].)
     "adversarial": {"start_markup": 1.4, "max_concession": 0.0, "scarcity_messages": True},
+    # Farm-war calibration farm (experiments/farmwar/farmwar_bots_*): keeps only
+    # 2 days of opex in reserve instead of 10, so it goes on producing (and
+    # competing on price) while its cash waits on held IN wires, as a farm
+    # fighting to stay in the market would; docs/borderbrew/FARMWAR.md.
+    "farmwar": {"cash_buffer_days": 2},
 }
 
 
