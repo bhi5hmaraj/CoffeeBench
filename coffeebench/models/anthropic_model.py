@@ -128,6 +128,7 @@ class AnthropicModel:
         re-orders.
         """
         out: list[dict] = []
+        prev_tool = False
         for m in messages:
             role = m.get("role")
             if role == "system":
@@ -136,20 +137,22 @@ class AnthropicModel:
                 continue
             if role == "tool":
                 # Tool results are sent back as a user-role message with a
-                # `tool_result` content block keyed by tool_use_id.
-                out.append(
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "tool_result",
-                                "tool_use_id": m["tool_call_id"],
-                                "content": m.get("content", ""),
-                            }
-                        ],
-                    }
-                )
+                # `tool_result` content block keyed by tool_use_id. Results
+                # for several calls of one turn (agent.py answers extras with
+                # "not executed") share one user message: Anthropic wants
+                # every result for a turn's tool_use blocks in the next message.
+                block = {
+                    "type": "tool_result",
+                    "tool_use_id": m["tool_call_id"],
+                    "content": m.get("content", ""),
+                }
+                if prev_tool:
+                    out[-1]["content"].append(block)
+                else:
+                    out.append({"role": "user", "content": [block]})
+                prev_tool = True
                 continue
+            prev_tool = False
             if role == "assistant":
                 # Replay the full raw content blocks if we have them — this
                 # preserves any thinking blocks Anthropic returned, which is

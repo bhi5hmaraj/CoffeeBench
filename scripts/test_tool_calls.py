@@ -3,7 +3,7 @@
 Before the 10 Dec 2026 fix, `Agent.step_apply` ran only the first tool call and
 silently dropped the rest with no tool result, so a model (DeepSeek via
 OpenRouter) believed a `report_suspicious_funds` call had run when it had not.
-Run:  PYTHONUTF8=1 .venv/Scripts/python.exe scripts/test_tool_calls.py
+Run:  uv run python scripts/test_tool_calls.py
 """
 import json
 import sys
@@ -12,6 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from coffeebench.agent import Agent
+from coffeebench.models.anthropic_model import AnthropicModel
 from coffeebench.models.openrouter_model import OpenRouterModel
 from coffeebench.models.types import ModelResponse, ToolCall
 
@@ -76,6 +77,13 @@ asst = [m for m in chat if m["role"] == "assistant"][0]
 ids = [tc["id"] for tc in asst["tool_calls"]]
 res = [m["tool_call_id"] for m in chat if m["role"] == "tool"]
 check(ids == res == ["c1", "c2"], "OpenRouter request has a result for every tool_call id")
+
+# The Anthropic wrapper puts both results in the one user message after the
+# assistant turn, as Anthropic requires for a turn with several tool_use blocks.
+anth = AnthropicModel._to_anthropic_messages(object.__new__(AnthropicModel), agent.messages)
+after = anth[[m["role"] for m in anth].index("assistant") + 1]
+check(after["role"] == "user" and [b["tool_use_id"] for b in after["content"]] == ["c1", "c2"],
+      "Anthropic request carries both results in the next user message")
 
 # Single call: unchanged shape (no extra key), so rule-bot runs stay byte-identical.
 ran.clear()
