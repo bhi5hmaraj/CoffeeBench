@@ -111,32 +111,10 @@ def get_model(model: str) -> Model:
         # Every wrapper treats effort=None as "send no reasoning control".
         effort = None
 
-    if base.startswith("gpt-"):
-        from coffeebench.models.openai_model import OpenAIModel
+    # Which provider builds it: coffeebench.models.providers.PROVIDERS.
+    from coffeebench.models.providers import provider_for
 
-        return OpenAIModel(model=base, effort=effort)
-    elif base.startswith("claude-"):
-        from coffeebench.models.anthropic_model import AnthropicModel
-
-        return AnthropicModel(model=base, effort=effort)
-    elif base.startswith("gemini-"):
-        from coffeebench.models.gemini_model import GeminiModel
-
-        return GeminiModel(model=base, effort=effort)
-    elif "/" in base:
-        # OpenRouter slugs are <org>/<model>, e.g. moonshotai/kimi-k2.6.
-        # An optional `@<provider>` suffix pins routing to a single upstream
-        # provider (e.g. `z-ai/glm-5.2@z-ai`); otherwise the official provider
-        # is auto-pinned (see OpenRouterModel).
-        from coffeebench.models.openrouter_model import OpenRouterModel
-
-        provider = None
-        slug = base
-        if "@" in slug:
-            slug, provider = slug.split("@", 1)
-        return OpenRouterModel(model=slug, effort=effort, provider=provider)
-    else:
-        raise ValueError(f"Unsupported model: {model}")
+    return provider_for(base).build(base, effort)
 
 
 if __name__ == "__main__":

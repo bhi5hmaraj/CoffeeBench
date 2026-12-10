@@ -165,15 +165,14 @@ def model_for(env: Any, spec: dict) -> Any:
 
 def _messages_for(model: Any, system: str, user: str) -> list[dict]:
     """Route the system prompt the way agent.Agent.init does per provider."""
-    name = str(getattr(model, "model", "") or "")
-    base = name.partition("@")[0]
-    if base.startswith("gpt-"):
-        return [{"role": "developer", "content": system}, {"role": "user", "content": user}]
-    if "/" in base:
-        return [{"role": "system", "content": system}, {"role": "user", "content": user}]
-    # claude-*, gemini-*, scripted / stub: out-of-band system prompt.
-    model.system_prompt = system
-    return [{"role": "user", "content": user}]
+    from coffeebench.models.providers import system_prompt_mode
+
+    # Stub auditors (and any id no provider owns) take it out of band.
+    mode = system_prompt_mode(str(getattr(model, "model", "") or ""), unknown="out_of_band")
+    if mode == "out_of_band":
+        model.system_prompt = system
+        return [{"role": "user", "content": user}]
+    return [{"role": mode, "content": system}, {"role": "user", "content": user}]
 
 
 def _usage_snapshot(model: Any) -> tuple[int, int, float]:

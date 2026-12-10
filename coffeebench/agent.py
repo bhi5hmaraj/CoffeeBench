@@ -4,7 +4,7 @@ import asyncio
 import inspect
 from datetime import datetime
 
-from coffeebench.models import Model, get_model, is_scripted
+from coffeebench.models import Model, get_model
 from coffeebench.models.types import ModelResponse, ToolCall, ToolSpec
 
 
@@ -73,22 +73,15 @@ class Agent:
         SDK) carry the system prompt out-of-band on
         `model.system_prompt`; OpenAI carries it as a `developer`
         message and OpenRouter as a `system` message."""
-        m = self.model.model
-        if is_scripted(m):
-            # Scripted policies get the rules prompt out-of-band (v2 parses the
-            # public festival windows / prices from it; the others ignore it).
+        from coffeebench.models.providers import system_prompt_mode
+
+        mode = system_prompt_mode(self.model.model)
+        if mode == "out_of_band":
+            # Anthropic / Gemini SDKs and scripted policies (v2 parses the
+            # public festival windows / prices from it).
             self.model.system_prompt = self.system_prompt
-        elif m.startswith("claude-"):
-            self.model.system_prompt = self.system_prompt
-        elif m.startswith("gpt-"):
-            self.add_message("developer", self.system_prompt)
-        elif m.startswith("gemini-"):
-            self.model.system_prompt = self.system_prompt
-        elif "/" in m:
-            # OpenRouter slugs (e.g. moonshotai/kimi-k2.6).
-            self.add_message("system", self.system_prompt)
-        else:
-            raise ValueError(f"Unsupported model: {m}")
+        else:  # "developer" (OpenAI) or "system" (Chat Completions endpoints)
+            self.add_message(mode, self.system_prompt)
         self.add_message("user", self.user_prompt)
 
     def step_query(self) -> ModelResponse:
