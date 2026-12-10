@@ -7,6 +7,10 @@ the tool and the prompt paragraph (and their absence when off), the cash and
 the ledger of an investment, the cap and the refusals, the delayed score, the
 weighted averages (production, delivery, roasting), the share factor and its
 clip, the views and the morning lines, the events, and that the run completes.
+The scripted roasters' `[roaster_bot] rank_by_quality` (off by default): on a
+copy of the stopped game, two farms list at the same price and the roaster
+bot bids on the higher-quality farm first (and on it at a higher price too),
+and that farm makes the sale.
 
     unset VIRTUAL_ENV; uv run python scripts/test_quality.py
 """
@@ -54,9 +58,11 @@ def check(cond, msg):
         raise AssertionError(msg)
 
 
-def build(tmp: Path, table: str, name: str, max_days: int = MAX_DAYS):
+def build(tmp: Path, table: str, name: str, max_days: int = MAX_DAYS, bot_keys: str = ""):
     cfg = tmp / f"{name}.toml"
     text = BASE.read_text().replace('name = "farmwar_allsonnet_s0"', f'name = "{name}"')
+    if bot_keys:  # extra [roaster_bot] keys, inside the config's own [roaster_bot] table
+        text = text.replace("lax_settlement = true\n", "lax_settlement = true\n" + bot_keys, 1)
     cfg.write_text(text + table)
     argv = sys.argv
     sys.argv = ["coffeebench.main", "--config", str(cfg), "--max_days", str(max_days), "--models", MODELS,
@@ -76,6 +82,77 @@ def tool_names(agent) -> list[str]:
 
 def close(a: float, b: float, eps: float = 1e-6) -> bool:
     return abs(float(a) - float(b)) < eps
+
+
+def check_roaster_ranking(env, tmp: Path) -> None:
+    """`[roaster_bot] rank_by_quality`: the scripted roaster ranks green listings
+    by asking price / (q / 70) ** 2 (clipped), q = the listing's seller_avg_quality.
+    Checked on a pickled copy of the stopped game (the game itself is untouched)."""
+    import pickle
+
+    from coffeebench.config import _roaster_bot_table
+    from coffeebench.models import heuristic_roaster_v2_model as bot_mod
+
+    # the key: parsed, validated, off by default, applied by build_run
+    check(_roaster_bot_table({"rank_by_quality": True}) == {"rank_by_quality": True}, "rank_by_quality not parsed")
+    try:
+        _roaster_bot_table({"rank_by_quality": "yes"})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("rank_by_quality = 'yes' accepted")
+    check(env.agents["roaster_A"].model.rank_by_quality is False, "rank_by_quality on by default")
+    env_on, _, _ = build(tmp, QUALITY_TABLE, "farmwar_quality_rank", max_days=3, bot_keys="rank_by_quality = true\n")
+    check(all(env_on.agents[r].model.rank_by_quality is True for r in ("roaster_A", "roaster_B")),
+          "[roaster_bot] rank_by_quality = true did not reach the roaster bots")
+    if env_on.event_logger is not None:
+        env_on.event_logger.close()
+
+    g = "green_coffee_kg"
+    c = pickle.loads(pickle.dumps(env))
+    for lt in list(c.marketplace.listings):  # only the two test listings stay open
+        if lt.status == "open" and lt.item_id == g:
+            c.business_apps[lt.seller_id].cancel_listing(lt.id)
+    quality_mod._state(c)["avg"].setdefault("farmer_A", {})[g] = 84.0  # factor (84/70)^2 = 1.44
+    fa, fb, ro = c.business_apps["farmer_A"], c.business_apps["farmer_B"], c.business_apps["roaster_A"]
+    qty = min(10, int(fa.inventory.get(g, 0)), int(fb.inventory.get(g, 0)))
+    check(qty > 0, "farmer_A / farmer_B hold no green to list")
+    la = fa.post_listing(g, qty, 3.0, 30)["listing_id"]
+    lb = fb.post_listing(g, qty, 3.0, 30)["listing_id"]
+    rows = ro.view_listings(item_id=g)["listings"]
+    by_id = {r["id"]: r for r in rows}
+    check(by_id[la]["seller_avg_quality"] == 84.0 and by_id[lb]["seller_avg_quality"] == 70.0,
+          f"listing qualities: {by_id[la].get('seller_avg_quality')}, {by_id[lb].get('seller_avg_quality')}")
+    check(close(bot_mod.quality_factor(by_id[la]), 1.44) and bot_mod.quality_factor(by_id[lb]) == 1.0
+          and bot_mod.quality_factor({"seller_avg_quality": 20}) == 0.5
+          and bot_mod.quality_factor({"seller_avg_quality": 100}) == 2.0 and bot_mod.quality_factor({}) == 1.0,
+          "quality factor or its clip wrong")
+    for day in range(STOP_DAY, STOP_DAY + 6):  # equal price: the better farm first, whatever the tie hash says
+        on = bot_mod.fixed_demand_picks(rows, qty, 6.0, day, "roaster_A", by_quality=True)
+        check(on and on[0][0]["id"] == la, f"day {day}: equal price, the higher-quality farm is not first")
+    # dearer but better: $4.00 at 84 (ranked at $2.78) beats $3.00 at 70; without the key it does not
+    fa.cancel_listing(la)
+    la = fa.post_listing(g, qty, 4.0, 30)["listing_id"]
+    rows = ro.view_listings(item_id=g)["listings"]
+    check(bot_mod.fixed_demand_picks(rows, qty, 6.0, STOP_DAY, "roaster_A")[0][0]["id"] == lb,
+          "without the key the cheaper listing is not first")
+    check(bot_mod.fixed_demand_picks(rows, qty, 6.0, STOP_DAY, "roaster_A", by_quality=True)[0][0]["id"] == la,
+          "with the key the better farm's dearer listing is not first")
+    # the bot itself (configured like build_run does) bids on the better farm, and it sells
+    bot = bot_mod.HeuristicRoasterV2Model()
+    bot.configure_roaster_bot({"fixed_demand_kg_per_day": qty, "price_cap": 6.0, "rank_by_quality": True})
+    bot.me, bot.day, bot.listings_market = "roaster_A", STOP_DAY, rows
+    calls = bot._phase_fd_place()
+    check(calls and calls[0][1] == "make_offer" and calls[0][2]["listing_id"] == la, f"bot bids: {calls}")
+    off = ro.make_offer(**calls[0][2])
+    check(off["status"] == "success", f"bot's bid refused: {off}")
+    deal = fa.accept_offer(off["offer_id"])
+    check(deal["status"] == "success" and deal["buyer_id"] == "roaster_A" and deal["qty"] == qty,
+          f"the better farm did not sell: {deal}")
+    plain = bot_mod.HeuristicRoasterV2Model()
+    plain.configure_roaster_bot({"fixed_demand_kg_per_day": qty, "price_cap": 6.0})
+    plain.me, plain.day, plain.listings_market = "roaster_A", STOP_DAY, rows
+    check(plain._phase_fd_place()[0][2]["listing_id"] == lb, "the default bot does not buy the cheapest")
 
 
 def main() -> int:
@@ -127,6 +204,7 @@ def main() -> int:
         for aid in ("farmer_A", "farmer_B", "roaster_A", "retailer_A"):
             for item in ("green_coffee_kg", "roasted_coffee_kg"):
                 check(close(quality_mod.average(env, aid, item), 70), f"{aid} {item} not at 70 before investing")
+        check_roaster_ranking(env, tmp)
 
         # invest: cash, ledger, delayed score
         fa = env.business_apps["farmer_A"]

@@ -9,7 +9,10 @@ the `seller_rating` / `buyer_rating` annotations on listings and offers,
 `view_ratings`, the track records against the event log (one farm's
 shipments are always delayed, `[mechanics.traits]`, so its on-time record is
 0%), the buyer record on hand-made invoices, a pickle round trip (checkpoint),
-the morning line, the `rating_given` events and run.json["ratings"].
+the morning line, the `rating_given` events and run.json["ratings"]. The
+scripted roasters' `[roaster_bot] min_seller_stars` / `min_seller_ratings`
+(off by default): on a copy of the stopped game a farm rated 1 star lists
+cheapest, and the roaster bot skips it and buys from the 4-star farm.
 
     unset VIRTUAL_ENV; uv run python scripts/test_ratings.py
 """
@@ -57,10 +60,12 @@ def check(cond, msg):
         raise AssertionError(msg)
 
 
-def build(tmp: Path, table: str, max_days: int = 12):
+def build(tmp: Path, table: str, max_days: int = 12, bot_keys: str = ""):
     tmp.mkdir(parents=True, exist_ok=True)
     cfg = tmp / "farmwar_ratings_test.toml"
     text = BASE.read_text().replace('name = "farmwar_allsonnet_s0"', 'name = "farmwar_ratings_test"')
+    if bot_keys:  # extra [roaster_bot] keys, inside the config's own [roaster_bot] table
+        text = text.replace("lax_settlement = true\n", "lax_settlement = true\n" + bot_keys, 1)
     cfg.write_text(text + table)
     argv = sys.argv
     sys.argv = ["coffeebench.main", "--config", str(cfg), "--max_days", str(max_days), "--models", MODELS,
@@ -108,6 +113,71 @@ def tool_names(agent) -> list[str]:
 
 def delivered(env, d) -> bool:
     return any(inv.reference == d.id for inv in env.business_apps[d.buyer_id].accounts_payable)
+
+
+def check_roaster_skip(c, env, d, tmp: Path) -> None:
+    """`[roaster_bot] min_seller_stars` / `min_seller_ratings` on `c`, a pickled
+    copy of the stopped game in which the buyer of deal `d` rated its seller 4."""
+    from coffeebench.config import _roaster_bot_table
+    from coffeebench.models import heuristic_roaster_v2_model as bot_mod
+
+    # the keys: parsed, validated, off by default, applied by build_run
+    check(_roaster_bot_table({"min_seller_stars": 3, "min_seller_ratings": 2})
+          == {"min_seller_stars": 3.0, "min_seller_ratings": 2}, "rating keys not parsed")
+    for bad in ({"min_seller_stars": 6}, {"min_seller_ratings": 0}):
+        try:
+            _roaster_bot_table(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"[roaster_bot] {bad} accepted")
+    check(env.agents["roaster_A"].model.min_seller_stars == 0.0, "min_seller_stars on by default")
+    env_on, _, _ = build(tmp / "bot", RATINGS_TABLE, max_days=3, bot_keys="min_seller_stars = 3\n")
+    check(all(env_on.agents[r].model.min_seller_stars == 3.0 and env_on.agents[r].model.min_seller_ratings == 1
+              for r in ("roaster_A", "roaster_B")), "[roaster_bot] min_seller_stars did not reach the roaster bots")
+    if env_on.event_logger is not None:
+        env_on.event_logger.close()
+
+    g = "green_coffee_kg"
+    good = d.seller_id
+    bad_deal = next((x for x in c.marketplace.deals if x.seller_id.startswith("farmer") and x.seller_id != good
+                     and delivered(c, x)), None)
+    check(bad_deal is not None, "no delivered deal of a second farm to rate low")
+    bad = bad_deal.seller_id
+    r = c.business_apps[bad_deal.buyer_id].rate_seller(bad_deal.id, 1, "arrived late, wrong weight")
+    check(r["status"] == "success", f"low rating refused: {r}")
+    for lt in list(c.marketplace.listings):  # only the two test listings stay open
+        if lt.status == "open" and lt.item_id == g:
+            c.business_apps[lt.seller_id].cancel_listing(lt.id)
+    gb, bb, ro = c.business_apps[good], c.business_apps[bad], c.business_apps["roaster_A"]
+    qty = 10
+    for farm in (gb, bb):  # the bots sell out: stock up by hand (this is a copy of the game)
+        if int(farm.inventory.get(g, 0)) < qty:
+            farm._add_lot(g, qty, 2.0, produced_day=STOP_DAY)
+    l_bad = bb.post_listing(g, qty, 2.0, 30)["listing_id"]  # the low-rated farm is cheaper
+    l_good = gb.post_listing(g, qty, 3.0, 30)["listing_id"]
+    rows = ro.view_listings(item_id=g)["listings"]
+    by_id = {x["id"]: x for x in rows}
+    check(by_id[l_bad]["seller_rating"]["avg_stars"] == 1.0 and by_id[l_bad]["seller_rating"]["n_ratings"] == 1
+          and by_id[l_good]["seller_rating"]["avg_stars"] == 4.0, "listing ratings wrong")
+    first = lambda **kw: bot_mod.fixed_demand_picks(rows, qty, 6.0, STOP_DAY, "roaster_A", **kw)[0][0]["id"]  # noqa: E731
+    check(first() == l_bad, "without the key the cheapest (low-rated) farm is not first")
+    picks = bot_mod.fixed_demand_picks(rows, 2 * qty, 6.0, STOP_DAY, "roaster_A", min_stars=3, min_ratings=1)
+    check(picks and all(p[0]["id"] != l_bad for p in picks) and picks[0][0]["id"] == l_good,
+          "the low-rated farm was not skipped")
+    check(first(min_stars=3, min_ratings=2) == l_bad, "skipped before min_seller_ratings ratings")
+    check(first(min_stars=1, min_ratings=1) == l_bad, "a farm at the threshold was skipped")
+    # the bot itself (configured like build_run does) skips the low-rated farm; the 4-star farm sells
+    bot = bot_mod.HeuristicRoasterV2Model()
+    bot.configure_roaster_bot({"fixed_demand_kg_per_day": qty, "price_cap": 6.0, "min_seller_stars": 3})
+    bot.me, bot.day, bot.listings_market = "roaster_A", STOP_DAY, rows
+    calls = bot._phase_fd_place()
+    check(calls and all(x[2]["listing_id"] != l_bad for x in calls) and calls[0][2]["listing_id"] == l_good,
+          f"bot bids: {calls}")
+    off = ro.make_offer(**calls[0][2])
+    check(off["status"] == "success", f"bot's bid refused: {off}")
+    deal = gb.accept_offer(off["offer_id"])
+    check(deal["status"] == "success" and deal["buyer_id"] == "roaster_A", f"the 4-star farm did not sell: {deal}")
 
 
 def main() -> int:
@@ -228,6 +298,7 @@ def main() -> int:
         clone = pickle.loads(pickle.dumps(env))
         check(clone.ratings == env.ratings and clone.rating_delivery_record == env.rating_delivery_record,
               "ratings state lost in a pickle round trip")
+        check_roaster_skip(clone, env, d, tmp)
 
         # morning line of the rated firm the next day
         obs = env._format_observation(d.seller_id, STOP_DAY + 1, None)
