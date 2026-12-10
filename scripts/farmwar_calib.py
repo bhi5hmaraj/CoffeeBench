@@ -21,8 +21,9 @@ has ended; a running game works too). For each run it reports:
   cash / trailing 3-day net cash outflow, receivables, and the bankruptcy day.
 
 The quota and the cap come from --quota / --cap, else from the run's config
-([roaster_bot] fixed_demand_kg_per_day / price_cap; --config, or
-experiments/<experiment>.toml found from the run folder), else 30 kg and no
+([roaster_bot] fixed_demand_kg_per_day / price_cap; --config, else the
+config.toml snapshot next to the seed folders, else experiments/<experiment>.toml
+or experiments/farmwar/<experiment>.toml found from the run folder), else 30 kg and no
 cap. Listing tracking is rebuilt from the agents' post_listing / make_offer /
 accept_offer / cancel_listing steps (best effort; a listing's quantity is also
 capped by its seller's unsold stock).
@@ -79,8 +80,12 @@ def _resolve(run_dir: str | Path) -> tuple[Path, Path]:
 def roaster_bot_params(config: str | Path | None, run_dir: Path) -> dict:
     """[roaster_bot] of the run's config: {quota, cap, source}."""
     cands = [Path(config)] if config else []
+    # The config snapshot coffeebench.main copies next to the seed folders, then
     # <output_root>/<experiment name>/seed_<n>/ -> experiments/<experiment name>.toml
+    # (farm-war configs live in experiments/farmwar/).
+    cands.append(run_dir.parent / "config.toml")
     cands.append(ROOT / "experiments" / f"{run_dir.parent.name}.toml")
+    cands.append(ROOT / "experiments" / "farmwar" / f"{run_dir.parent.name}.toml")
     for c in cands:
         if c.is_file():
             with c.open("rb") as fh:
