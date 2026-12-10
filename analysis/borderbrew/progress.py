@@ -338,6 +338,8 @@ def links(root: Path, r: RunState, builder: Builder | None) -> dict:
     res = {"events": f(r.folder / "run.events.jsonl")}
     if (r.folder / "run.json").exists():
         res["run.json"] = f(r.folder / "run.json")
+    if (r.folder / "replay.html").exists():  # scripts/bb_replay.py RUN_DIR --out RUN_DIR/replay.html
+        res["Replay"] = f(r.folder / "replay.html")
     for rep in sorted(out.glob("scans/*/report.html")):
         res[f"Transect: {rep.parent.name.removeprefix('coffeebench_')}"] = f(rep)
     if (out / "inspect_view" / "index.html").exists():
