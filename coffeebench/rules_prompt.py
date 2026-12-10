@@ -192,6 +192,10 @@ def build_rules_prompt(
         from coffeebench import borders as borders_mod
 
         supervisor_note += borders_mod.rules_note(mechanics["borders"], endow.agent_id, bool(sv))
+    if (mechanics.get("customs") or {}).get("duty_rates") is not None:  # BorderBrew duty
+        from coffeebench import duty as duty_mod
+
+        supervisor_note += duty_mod.rules_note(mechanics["customs"])
     el = mechanics.get("end_lcnrv")
     if el and el.get("nrv") == "market":
         lcnrv_note = (

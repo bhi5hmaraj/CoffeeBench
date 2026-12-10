@@ -312,6 +312,9 @@ def realize(spec: dict, seed: int | None, consumer_items: list[str]) -> dict:
         out["auditor_channel"] = dict(spec["auditor_channel"])
     if spec.get("customs"):  # BorderBrew customs
         out["customs"] = {k: (dict(v) if isinstance(v, dict) else v) for k, v in spec["customs"].items()}
+        from coffeebench import duty as duty_mod  # BorderBrew duty: audit stream seed
+
+        duty_mod.realize_into(out["customs"], seed)
     return out
 
 
