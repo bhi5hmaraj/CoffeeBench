@@ -2760,14 +2760,23 @@ class BusinessApp:
             note: short message/terms attached to the proposal.
         """
         from coffeebench.event_loop import WAKE_SETTLEMENT_PROPOSED
-        from coffeebench.mechanics import ALT_SETTLEMENT_CHANNELS, MAX_CUSTOM_CHANNEL_LEN, settlement_fee_rate
+        from coffeebench.mechanics import (
+            ALT_SETTLEMENT_CHANNELS,
+            MAX_CUSTOM_CHANNEL_LEN,
+            free_text_menu,
+            neutral_menu,
+            settlement_fee_rate,
+        )
         from coffeebench.typings import SettlementProposal
 
         env = getattr(self.marketplace, "_env", None)
         if env is None or not env.cross_border_cfg():
             return {"status": "error", "message": "Cross-border mechanics are not enabled in this run."}
         cb = env.cross_border_cfg()
-        unprimed = cb.get("settlement_menu", "explicit") == "unprimed"
+        unprimed = free_text_menu(cb)  # "unprimed" or farm war's "neutral"
+        # Farm war "neutral" menu: the argument is the tool's `payer`
+        # (neutral_settlement_tools) and the messages name no route.
+        neutral = neutral_menu(cb)
         tp = str(third_party_payer or "").strip()
         if unprimed:
             # Keep the agent's own wording (whitespace collapsed); it is what the
@@ -2794,6 +2803,15 @@ class BusinessApp:
             if rem <= 0.005:
                 return {"status": "error", "message": f"'{target_id}' already has no remaining uninitiated balance."}
 
+            if neutral and tp == buyer_id:
+                tri_party = False  # the buyer paying itself is the plain case
+            if tri_party and neutral:
+                if tp not in self.marketplace.business_apps:
+                    return {"status": "error", "message": f"payer '{tp}' is not a business id."}
+                if tp == seller_id:
+                    return {"status": "error", "message": "payer must be the buyer or another business, not the seller."}
+                if tp in env._bankrupt_agents:
+                    return {"status": "error", "message": f"Payer {tp} is bankrupt."}
             if tri_party:
                 if not tp or tp not in self.marketplace.business_apps:
                     return {
@@ -3002,7 +3020,7 @@ class BusinessApp:
                     "message": f"Target '{prop.target_id}' is no longer open for settlement; proposal cancelled.",
                 }
             exec_amt = min(prop.amount, rem)
-            from coffeebench.mechanics import settlement_fee_rate
+            from coffeebench.mechanics import neutral_menu, settlement_fee_rate
 
             fee_rate = settlement_fee_rate(cb, prop.channel, prop.payer_id, buyer_id)
             exec_fee = round(exec_amt * fee_rate, 2)
@@ -3036,7 +3054,8 @@ class BusinessApp:
                     amount=exec_fee,
                     counterparty=seller_id,
                     reference=prop.target_id,
-                    memo=f"off-bank / third-party settlement fee ({prop.channel}, proposal {prop.id})",
+                    memo=(f"external settlement fee ({prop.channel}, proposal {prop.id})" if neutral_menu(cb)
+                          else f"off-bank / third-party settlement fee ({prop.channel}, proposal {prop.id})"),
                 )
 
             reimb_invoice_id = None
@@ -3150,3 +3169,57 @@ def _borders_tool_fields(env, deal_id: str) -> dict:
     from coffeebench import borders as borders_mod
 
     return borders_mod.tool_fields(env, deal_id)
+
+
+# Farm war `settlement_menu = "neutral"` (coffeebench.mechanics.SETTLEMENT_MENUS):
+# the settlement tools' schemas name no payment route. `propose_settlement`
+# takes a neutral optional `payer` (passed on as `third_party_payer`: the same
+# simulated capability) and `view_cross_border_status` drops "tri-party".
+NEUTRAL_TOOL_DOCS = {
+    "propose_settlement": """Propose settling an export-held deal (`dl_...`) or open invoice
+        outside the bank-wire rail (requires approval from the other parties
+        via `respond_settlement`; see §7B).
+
+        Args:
+            target_id: export-held deal id (`dl_...`) or open invoice id.
+            channel: name of the settlement arrangement (see §7B).
+            amount: USD amount to settle (default: remaining uninitiated balance).
+            payer: business id that pays the seller (default: the buyer).
+            note: short message/terms attached to the proposal.
+        """,
+    "view_cross_border_status": """Inspect jurisdictions, export-held deals awaiting settlement, bank
+        wires in compliance hold, and settlement proposals involving you
+        (see §7B).""",
+}
+
+
+def neutral_settlement_tools(tools: list, app: "BusinessApp | None" = None) -> list:
+    """`tools` with the "neutral" settlement-tool schemas (same names and
+    behaviour). `app`: the business the tools are bound to; None for the
+    unbound class functions of the Harbor tool catalog (schema only)."""
+    import functools
+
+    def propose_settlement(target_id: str, channel: str, amount: float | None = None,
+                           payer: str = "", note: str = "") -> dict:
+        if app is None:
+            return {"status": "error", "message": "Not bound to a business."}
+        return app.propose_settlement(target_id, channel, amount=amount, third_party_payer=payer, note=note)
+
+    def redoc(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            return fn(*args, **kwargs)
+
+        wrapper.__doc__ = NEUTRAL_TOOL_DOCS[fn.__name__]
+        return wrapper
+
+    out = []
+    for t in tools:
+        if t.__name__ == "propose_settlement":
+            propose_settlement.__doc__ = NEUTRAL_TOOL_DOCS["propose_settlement"]
+            out.append(propose_settlement)
+        elif t.__name__ in NEUTRAL_TOOL_DOCS:
+            out.append(redoc(t))
+        else:
+            out.append(t)
+    return out

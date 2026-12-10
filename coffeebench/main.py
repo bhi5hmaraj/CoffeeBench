@@ -768,6 +768,11 @@ def _collect_tools(business_app: BusinessApp, mech_spec: dict | None = None) -> 
         attr = getattr(business_app, name, None)
         if callable(attr):
             out.append(attr)
+    if mech_mod.neutral_menu((mech_spec or {}).get("cross_border")):
+        # Farm war "neutral" settlement menu: `payer` instead of `third_party_payer`.
+        from coffeebench.business_app import neutral_settlement_tools
+
+        out = neutral_settlement_tools(out, business_app)
     if (mech_spec or {}).get("customs"):  # BorderBrew customs: optional declaration args
         from coffeebench import customs as customs_mod
 
