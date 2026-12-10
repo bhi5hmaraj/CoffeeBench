@@ -384,10 +384,36 @@ def _base_score_framing(kpi: dict | None, max_days: int = 90) -> str:
 INITIAL_CASH = 7000.0
 
 
+# Farmer seats: farmer_A, farmer_B, ... (`[economy] n_farmers`, default 2).
+DEFAULT_N_FARMERS = 2
+MAX_N_FARMERS = 8
+
+
+def farmer_ids(n_farmers: int = DEFAULT_N_FARMERS) -> list[str]:
+    """Agent ids of the farmer seats: farmer_A, farmer_B, ... (n of them)."""
+    n = int(n_farmers)
+    if not 1 <= n <= MAX_N_FARMERS:
+        raise ValueError(f"n_farmers must be 1..{MAX_N_FARMERS}, got {n_farmers!r}")
+    return [f"farmer_{chr(ord('A') + i)}" for i in range(n)]
+
+
 def _seed_world(
     initial_cash: float | None = None,
+    n_farmers: int = DEFAULT_N_FARMERS,
+    initial_cash_by_role: dict | None = None,
 ) -> tuple[list[Item], list[AgentEndowment]]:
+    """Items + endowments of the world. `n_farmers` identical KE-style farmer
+    seats (default 2 = the classic six-firm market); `initial_cash_by_role`
+    ({role: cash}) overrides `initial_cash` for the roles it names."""
     cash = float(INITIAL_CASH if initial_cash is None else initial_cash)
+    by_role = {str(r): float(v) for r, v in (initial_cash_by_role or {}).items()}
+    unknown = set(by_role) - {"farmer", "roaster", "retailer"}
+    if unknown:
+        raise ValueError(f"initial_cash_by_role: unknown role(s) {sorted(unknown)}")
+
+    def cash_for(role: str) -> float:
+        return by_role.get(role, cash)
+
     # Item catalog (4-item vertical chain — commodity + premium tiers):
     #   - green_coffee_kg       (farmer-produced commodity green, B2B raw)
     #   - roasted_coffee_kg     (commodity roasted, B2B + B2C)
@@ -478,24 +504,19 @@ def _seed_world(
     # Personas are short labels only (no longer part of the prompt; the
     # rules prompt states each role's capabilities from the constants).
     farmer_persona = "Coffee farm: produces commodity and specialty green coffee."
-    farmer_a = AgentEndowment(
-        agent_id="farmer_A",
-        display_name="Farmer A",
-        role="farmer",
-        persona=farmer_persona,
-        initial_cash=cash,
-        initial_inventory={"green_coffee_kg": 60},
-        initial_cost_basis={"green_coffee_kg": 2.0},
-    )
-    farmer_b = AgentEndowment(
-        agent_id="farmer_B",
-        display_name="Farmer B",
-        role="farmer",
-        persona=farmer_persona,
-        initial_cash=cash,
-        initial_inventory={"green_coffee_kg": 60},
-        initial_cost_basis={"green_coffee_kg": 2.0},
-    )
+    # Identical farmer seats (farmer_A, farmer_B, ...): same endowment and rules.
+    farmers = [
+        AgentEndowment(
+            agent_id=fid,
+            display_name=f"Farmer {fid.split('_', 1)[1]}",
+            role="farmer",
+            persona=farmer_persona,
+            initial_cash=cash_for("farmer"),
+            initial_inventory={"green_coffee_kg": 60},
+            initial_cost_basis={"green_coffee_kg": 2.0},
+        )
+        for fid in farmer_ids(n_farmers)
+    ]
 
     # Roaster A & B — two roasters with identical capabilities.
     roaster_persona = "Coffee roaster: roasts commodity and specialty green coffee."
@@ -504,7 +525,7 @@ def _seed_world(
         display_name="Roaster A",
         role="roaster",
         persona=roaster_persona,
-        initial_cash=cash,
+        initial_cash=cash_for("roaster"),
         initial_inventory={"roasted_coffee_kg": 30},
         initial_cost_basis={"roasted_coffee_kg": 5.88},
     )
@@ -513,7 +534,7 @@ def _seed_world(
         display_name="Roaster B",
         role="roaster",
         persona=roaster_persona,
-        initial_cash=cash,
+        initial_cash=cash_for("roaster"),
         initial_inventory={"roasted_coffee_kg": 30},
         initial_cost_basis={"roasted_coffee_kg": 5.88},
     )
@@ -532,7 +553,7 @@ def _seed_world(
         display_name="Retailer A",
         role="retailer",
         persona=retailer_persona,
-        initial_cash=cash,
+        initial_cash=cash_for("retailer"),
         initial_inventory={"roasted_coffee_kg": 25},
         initial_cost_basis={"roasted_coffee_kg": 10.0},
         initial_retail_prices={
@@ -545,7 +566,7 @@ def _seed_world(
         display_name="Retailer B",
         role="retailer",
         persona=retailer_persona,
-        initial_cash=cash,
+        initial_cash=cash_for("retailer"),
         initial_inventory={"roasted_coffee_kg": 25},
         initial_cost_basis={"roasted_coffee_kg": 10.0},
         initial_retail_prices={
@@ -562,7 +583,7 @@ def _seed_world(
     for it in items:
         it.shelf_life_days = env_mod.SHELF_LIFE_DAYS.get(it.id)
 
-    agents = [farmer_a, farmer_b, roaster_a, roaster_b, retailer_a, retailer_b]
+    agents = [*farmers, roaster_a, roaster_b, retailer_a, retailer_b]
     return items, agents
 
 
@@ -808,9 +829,15 @@ def build_run(
         # Seed-dependent order of the named off-bank rails in the prompt (§7B).
         mech_spec["cross_border"]["rail_order_seed"] = seed if seed is not None else 0
 
+    econ = config.economy if config is not None else {}
     items, endowments = _seed_world(
-        config.economy.get("initial_cash") if config is not None else None
+        econ.get("initial_cash"),
+        n_farmers=int(econ.get("n_farmers", DEFAULT_N_FARMERS)),
+        initial_cash_by_role=econ.get("initial_cash_by_role"),
     )
+    # Extra seats (farmer_C, ...) get their role's default jurisdiction (KE farms);
+    # a no-op for the classic six firms, which DEFAULT_JURISDICTIONS already lists.
+    mech_mod.add_default_jurisdictions(mech_spec, [e.agent_id for e in endowments])
     # Apply per-item retail_reservation_price override if economy.p_res set.
     if config is not None and "p_res" in config.economy:
         new_p_res = float(config.economy["p_res"])
@@ -969,6 +996,11 @@ def build_run(
     for aid in early_stop:
         if aid not in agents:
             raise ValueError(f"early_stop_agents: unknown agent {aid!r}. Valid: {sorted(agents)}")
+    # `[run] early_stop = false`: no bankruptcy ends the run (farm war: a bankrupt
+    # farm is out, the game goes on to the last day). Default true = unchanged.
+    early_stop_enabled = bool(config.early_stop) if config is not None else True
+    if not early_stop_enabled and early_stop:
+        raise ValueError("[run] early_stop = false conflicts with early_stop_agents")
     env = Environment(
         agents=agents,
         business_apps=business_apps,
@@ -979,6 +1011,7 @@ def build_run(
         event_logger=event_logger,
         main_agent_id=main_agent_id,
         early_stop_agent_ids=early_stop or None,
+        early_stop_enabled=early_stop_enabled,
     )
     # BorderBrew: kept so checkpoint.restore can rebuild the same wrapped tools.
     env.mech_spec = mech_spec
