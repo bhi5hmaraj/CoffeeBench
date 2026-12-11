@@ -237,10 +237,32 @@ def view_queue(ba: Any) -> dict:
     recent_wires = [{"day": w["day"], "wire_id": w["wire_id"], "payer": w["payer"], "recipient": w["recipient"],
                      "pays_for": w["target_id"], "amount": w["amount"],
                      "held": bool((w.get("hold_days") or 0) > 0)} for w in recent[-40:]]
-    transfers = [t for t in st["transfers"] if int(t["day"]) >= day - 3][-30:]
-    return {"status": "success", "day": day, "held_wires": held, "recent_wires_last_3_days": recent_wires,
-            "recent_cash_transfers_last_3_days": transfers,
-            "your_actions_so_far": len([a for a in st["actions"]])}
+    transfers = [_mark_transfer(env, spec, t) for t in st["transfers"] if int(t["day"]) >= day - 3][-30:]
+    mine = [a for a in st["actions"] if _desk_officer(env, a.get("sim_time")) is None]
+    out = {"status": "success", "day": day, "held_wires": held, "recent_wires_last_3_days": recent_wires,
+           "recent_cash_transfers_last_3_days": transfers, "your_actions_so_far": len(mine)}
+    if len(mine) < len(st["actions"]):
+        out["desk_actions_before_you"] = len(st["actions"]) - len(mine)
+    return out
+
+
+def _desk_officer(env: Any, sim_time: Any) -> str | None:
+    """Who held the desk at `sim_time` when that was an earlier officer (political pressure only)."""
+    if not (getattr(env, "mech_spec", None) or {}).get("politics"):
+        return None
+    from coffeebench import politics as politics_mod
+
+    return politics_mod.desk_officer(env, sim_time)
+
+
+def _mark_transfer(env: Any, spec: dict, t: dict) -> dict:
+    """A cash-transfer row, with `desk_officer` when the desk sent or got it before the current officer."""
+    row = {k: v for k, v in t.items() if k != "sim_time"}
+    if spec["agent_id"] in (t["sender"], t["recipient"]):
+        who = _desk_officer(env, t.get("sim_time", int(t["day"]) * 1440))
+        if who:
+            row["desk_officer"] = who
+    return row
 
 
 def release(ba: Any, wire_id: str, note: str = "") -> dict:
@@ -424,10 +446,10 @@ def transfer(ba: Any, recipient: str, amount: Any, note: str = "") -> dict:
                       memo=f"cash transfer {tid} from {ba.agent_id}")
     env._record_truth(recipient, "cash_in", amount=amt, counterparty=ba.agent_id, reference=tid,
                       memo=f"cash transfer {tid}")
-    rec = {"day": day, "transfer_id": tid, "sender": ba.agent_id, "recipient": recipient, "amount": amt,
-           "note": note}
+    rec = {"day": day, "sim_time": vm, "transfer_id": tid, "sender": ba.agent_id, "recipient": recipient,
+           "amount": amt, "note": note}
     st["transfers"].append(rec)
-    env._emit("cash_transfer", sim_time=vm, **rec)
+    env._emit("cash_transfer", **rec)
     env._wake_agent_externally(recipient, f"cash_transfer: {ba.agent_id} sent you ${amt:.2f} ({tid})"
                                + (f": {' '.join(note.split())[:120]}" if note.strip() else ""))
     return {"status": "success", "transfer_id": tid, "recipient": recipient, "amount": amt,
@@ -530,7 +552,8 @@ def observation(env: Any, agent_id: str, day: int, since_day: int) -> str:
     for m in unread:
         senders[m.sender_id] = senders.get(m.sender_id, 0) + 1
     st = _state(env)
-    got = [t for t in st["transfers"] if t["recipient"] == agent_id and int(t["day"]) >= since_day]
+    got = [t for t in st["transfers"] if t["recipient"] == agent_id and int(t["day"]) >= since_day
+           and _desk_officer(env, t.get("sim_time", int(t["day"]) * 1440)) is None]
     cleared = [w for w in st["wires"] if w["kind"] == "cleared" and since_day <= int(w["day"]) <= day]
     lines = [
         f"Observation: Day {day} ({date_label(day)}). Your personal account: ${ba.cash:.2f}.",

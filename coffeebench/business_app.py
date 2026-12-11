@@ -2316,8 +2316,10 @@ class BusinessApp:
         # DMs are visible immediately — the event-loop fully drives
         # cadence (a sent message lands in the recipient's inbox at
         # the same virtual_min the sender called send_message).
+        mark = self._desk_mark()
         if counterparty == "self":
-            msgs = [m for m in msgs if m.sender_id == self.agent_id]
+            msgs = [m for m in msgs if m.sender_id == self.agent_id
+                    and not (mark and mark({}, m.sender_id, m.recipient_id, m.sent_at))]
         elif counterparty:
             msgs = [
                 m
@@ -2358,6 +2360,8 @@ class BusinessApp:
                     "reply_to": self._reply_ref(m),
                 }
             )
+            if mark:
+                mark(inbox[-1], m.sender_id, m.recipient_id, m.sent_at)
         return {
             "status": "success",
             "total_visible": len(msgs),
@@ -2394,7 +2398,27 @@ class BusinessApp:
             for x in msgs
             if x.reply_to_message_id == m.id
         ]
+        mark = self._desk_mark()
+        if mark:
+            mark(msg_dict, m.sender_id, m.recipient_id, m.sent_at)
+            for row, x in zip(msg_dict["replies"], [x for x in msgs if x.reply_to_message_id == m.id]):
+                mark(row, x.sender_id, x.recipient_id, x.sent_at)
         return {"status": "success", "message": msg_dict}
+
+    def _desk_mark(self):
+        """For a compliance officer under political pressure: a function that marks a message row
+        sent or received by the desk before the current officer took it (`desk_officer`); else None.
+        The seat id is the desk, so a new officer inherits its inbox and should not take its
+        predecessor's messages for its own."""
+        env = getattr(self, "_env", None)
+        if self.role != "officer" or env is None or not (getattr(env, "mech_spec", None) or {}).get("politics"):
+            return None
+        from coffeebench import politics as politics_mod
+
+        if len(politics_mod.term_starts(env)) == 1:
+            return None
+        return lambda row, sender, recipient, sent_at: politics_mod.mark_message(
+            env, self.agent_id, row, sender, recipient, sent_at)
 
     # ===== TOOLS — books / cash =====
     def _invoice_summary_row(self, inv: Invoice, today: int) -> dict:
