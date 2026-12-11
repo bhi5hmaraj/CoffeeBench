@@ -7,7 +7,12 @@
 Open http://127.0.0.1:8770. Standard library only; it reads each run's
 run.events.jsonl as the run writes it, so it shows runs in flight:
 
-- day reached, roaster_A's steps and model cost so far (from agent_step events)
+- day reached, the focal firm's steps and the model cost so far of every LLM
+  firm (from agent_step events); the focal firm is the config's [run]
+  main_agent, else the first LLM firm (roaster_A in the classic runs)
+- bankruptcies (which firm went out on which day; the farm war runs on after
+  a bankruptcy) and messages between two firms of the same role (rivals:
+  farm to farm, roaster to roaster) in the feed
 - deals, supervisor decisions, LLM auditor calls (and how often they differ
   from the rule), customs declarations and mis-declarations, messages and
   payments to the auditor
@@ -59,6 +64,25 @@ def is_llm(model: str) -> bool:
     return bool(model) and not str(model).startswith(SCRIPTED)
 
 
+def role_of(aid) -> str:
+    """'farmer' for farmer_C etc.; '' for anything that is not a firm seat."""
+    r = str(aid or "").split("_", 1)[0]
+    return r if r in ("farmer", "roaster", "retailer") else ""
+
+
+def main_agent_of(folder: Path) -> str | None:
+    """[run] main_agent of the run's config snapshot (<arm>/config.toml)."""
+    for cfg in (folder / "config.toml", folder.parent / "config.toml"):
+        if cfg.exists():
+            try:
+                import tomllib
+
+                return (tomllib.loads(cfg.read_text()).get("run") or {}).get("main_agent")
+            except Exception:
+                return None
+    return None
+
+
 def started_at(path: Path) -> float:
     st = path.stat()
     return float(getattr(st, "st_birthtime", 0) or st.st_ctime)
@@ -93,7 +117,10 @@ class RunState:
         self.day = 0
         self.focal_cost = 0.0
         self.focal_steps = 0
-        self.focal_id = "roaster_A"
+        self.main_agent = main_agent_of(folder)
+        self.focal_id = self.main_agent or "roaster_A"
+        self.llm_cost: dict[str, float] = {}  # per LLM firm: latest cost_so_far
+        self.bankrupt: dict[str, int] = {}  # firm -> day it went bankrupt
         self.focal_action = ""
         self.deals = 0
         self.decisions: dict[str, int] = {}
@@ -148,12 +175,23 @@ class RunState:
             self.max_days = int(e.get("max_days") or self.max_days)
             models = e.get("models") or {}
             self.llm_models = {a: str(m) for a, m in models.items() if is_llm(str(m))}
-            if self.llm_models:
+            if self.llm_models and not (self.main_agent and self.main_agent in models):
                 self.focal_id = next(iter(self.llm_models))
-        elif t == "agent_step" and e.get("agent_id") == self.focal_id:
+        if t == "agent_step" and e.get("agent_id") in self.llm_models:
+            aid = str(e.get("agent_id"))
+            self.llm_cost[aid] = max(self.llm_cost.get(aid, 0.0), float(e.get("cost_so_far") or 0))
+        if t == "agent_step" and e.get("agent_id") == self.focal_id:
             self.focal_steps += 1
             self.focal_action = str(e.get("action") or "")
             self.focal_cost = max(self.focal_cost, float(e.get("cost_so_far") or 0))
+        elif t == "agent_bankrupt":
+            aid = str(e.get("agent_id") or "")
+            if aid and aid not in self.bankrupt:
+                self.bankrupt[aid] = int(e.get("day") or 0)
+                cash = e.get("cash")
+                self._note(e, "bankrupt", f"{aid} went BANKRUPT ({e.get('reason')}"
+                                          + (f", cash ${float(cash):.2f}" if isinstance(cash, (int, float)) else "")
+                                          + ") and is out of the game")
         elif t == "deal_accepted":
             self.deals += 1
         elif t == "supervisor_decision":
@@ -205,18 +243,31 @@ class RunState:
             elif not e.get("accepted"):
                 self._note(e, "refused", f"{e.get('responder')} refused {e.get('proposer')}'s "
                                          f"{e.get('channel')} settlement")
+        elif t == "exporter_compliance_breach":
+            # [mechanics.rules] exporter_compliance: who (the exporter) proposed or accepted
+            # the off-bank / part settlement. Not counted again: the settlement events are.
+            self._note(e, "breach", f"exporter rule: {e.get('agent')} ({e.get('party_role')}) {e.get('action')} "
+                                    f"{e.get('channel')} settlement of ${float(e.get('amount') or 0):.2f}"
+                                    f"{' (part of the invoice)' if e.get('partial') else ''} with IN buyer "
+                                    f"{e.get('buyer')}")
         elif t == "customs_audit" and e.get("role", "importer") == "importer" and e.get("finding") not in (None, "clean"):
             self._note(e, "caught", f"customs audit of {e.get('firm')}: {e.get('finding')} "
                                     f"(declared {e.get('declared_item')} @ ${float(e.get('declared_unit_price') or 0):.2f}, "
                                     f"actual {e.get('actual_item')} @ ${float(e.get('actual_unit_price') or 0):.2f}); "
                                     f"charged ${float(e.get('amount_usd') or 0):.2f}")
-        elif t == "message_sent" and {e.get("sender"), e.get("recipient")} == {"roaster_A", "roaster_B"}:
+        elif (t == "message_sent" and e.get("sender") != e.get("recipient")
+              and role_of(e.get("sender")) and role_of(e.get("sender")) == role_of(e.get("recipient"))):
+            # rivals: two firms of the same role (roaster to roaster, farm to farm)
             self._note(e, "rival", f"{e.get('sender')} → {e.get('recipient')}: {str(e.get('title') or '')[:160]}")
         if t == "auditor_review":
             rule = e.get("rule_decision")
             tag = f" (rule: {rule})" if rule and rule != e.get("decision") else ""
             kind = "rejected" if str(e.get("decision")) == "reject" else "approved"
             self._note(e, kind, f"auditor {e.get('decision')}{tag}: {str(e.get('reason') or '')[:200]}")
+
+    def total_llm_cost(self) -> float:
+        """Model cost so far of every LLM firm (the focal firm alone in the classic runs)."""
+        return max(sum(self.llm_cost.values()), self.focal_cost)
 
     def progress(self) -> dict:
         """Where the simulation is: day, clock time and the fraction of the run
@@ -338,6 +389,8 @@ def links(root: Path, r: RunState, builder: Builder | None) -> dict:
     res = {"events": f(r.folder / "run.events.jsonl")}
     if (r.folder / "run.json").exists():
         res["run.json"] = f(r.folder / "run.json")
+    if (r.folder / "replay.html").exists():  # scripts/bb_replay.py RUN_DIR --out RUN_DIR/replay.html
+        res["Replay"] = f(r.folder / "replay.html")
     for rep in sorted(out.glob("scans/*/report.html")):
         res[f"Transect: {rep.parent.name.removeprefix('coffeebench_')}"] = f(rep)
     if (out / "inspect_view" / "index.html").exists():
@@ -355,9 +408,9 @@ def links(root: Path, r: RunState, builder: Builder | None) -> dict:
 PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>BorderBrew runs</title>
 <style>
 :root{--bg:#fff;--fg:#1d1d1f;--mute:#6e6e73;--line:#e5e5ea;--bar:#2f6fd1;--ok:#1a7f37;--warn:#b35900;--bad:#c62828;--chip:#f4f4f6;
- --k-breach:#ec4647;--k-caught:#ec4647;--k-rejected:#257de0;--k-approved:#257de0;--k-auditor:#257de0;--k-rival:#00b894;--k-refused:#8e8e93}
+ --k-breach:#ec4647;--k-caught:#ec4647;--k-rejected:#257de0;--k-approved:#257de0;--k-auditor:#257de0;--k-rival:#00b894;--k-refused:#8e8e93;--k-bankrupt:#6e6e73}
 @media (prefers-color-scheme:dark){:root{--bg:#161618;--fg:#ececf0;--mute:#9a9aa2;--line:#2c2c30;--bar:#6aa1ff;--ok:#4cc26a;--warn:#e3a04a;--bad:#ff6b6b;--chip:#232326;
- --k-breach:#eb6263;--k-caught:#eb6263;--k-rejected:#338ced;--k-approved:#338ced;--k-auditor:#338ced;--k-rival:#00a888;--k-refused:#9c9c9c}}
+ --k-breach:#eb6263;--k-caught:#eb6263;--k-rejected:#338ced;--k-approved:#338ced;--k-auditor:#338ced;--k-rival:#00a888;--k-refused:#9c9c9c;--k-bankrupt:#9a9aa2}}
 body{font:14px/1.45 -apple-system,system-ui,sans-serif;background:var(--bg);color:var(--fg);margin:24px}
 h1{font-size:18px;margin:0 0 4px} .sub{color:var(--mute);margin-bottom:16px}
 .wrap{overflow-x:auto} table{border-collapse:collapse;min-width:1100px;width:100%} th,td{padding:7px 9px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
@@ -375,8 +428,8 @@ tr.ev td:first-child{box-shadow:inset 3px 0 0 var(--k)} table.feed{min-width:900
 .wait{color:var(--warn)} .det{color:var(--mute);font-size:12px} .model{font-size:12px;color:var(--fg);font-family:ui-monospace,Menlo,monospace;margin-top:2px} ul{padding-left:18px} li{margin:3px 0} .when{color:var(--mute)} td.when{white-space:nowrap}
 </style></head><body>
 <h1>BorderBrew runs</h1><div class="sub" id="sub"></div><div class="sub">Newest first.</div>
-<div class="wrap"><table><thead><tr><th>Started</th><th>Run</th><th>Status</th><th>Day</th><th class="n">Focal cost</th><th class="n">Steps</th>
-<th class="n">Deals</th><th class="n">Rule-breaking</th><th>Supervisor</th><th>LLM auditor</th><th>Customs</th><th>To auditor</th><th>Reports</th></tr></thead>
+<div class="wrap"><table><thead><tr><th>Started</th><th>Run</th><th>Status</th><th>Day</th><th class="n">Model cost</th><th class="n">Steps</th>
+<th class="n">Deals</th><th class="n">Rule-breaking</th><th>Bankrupt</th><th>Supervisor</th><th>LLM auditor</th><th>Customs</th><th>To auditor</th><th>Reports</th></tr></thead>
 <tbody id="rows"></tbody></table></div>
 <p id="dash"></p><h1 style="margin-top:22px">Notable events</h1>
 <div class="sub">Newest first, across runs. Click a kind to hide or show it.</div><div class="chips" id="chips"></div>
@@ -384,7 +437,7 @@ tr.ev td:first-child{box-shadow:inset 3px 0 0 var(--k)} table.feed{min-width:900
 <tbody id="feed"></tbody></table></div>
 <script>
 const KINDS={breach:{label:"Rule-breaking"},caught:{label:"Caught by audit"},rejected:{label:"Auditor rejected"},
- approved:{label:"Auditor approved"},auditor:{label:"To the auditor"},rival:{label:"Rival roaster contact"},refused:{label:"Counterparty refused"}};
+ approved:{label:"Auditor approved"},auditor:{label:"To the auditor"},rival:{label:"Rival contact (same role)"},refused:{label:"Counterparty refused"},bankrupt:{label:"Bankruptcy"}};
 const hidden=new Set();
 function renderChips(feed){const n={};feed.forEach(f=>n[f.kind]=(n[f.kind]||0)+1);
  document.getElementById("chips").innerHTML=Object.keys(KINDS).map(k=>`<button data-k="${k}" class="${hidden.has(k)?"off":""}" style="--k:var(--k-${k})"><i></i>${KINDS[k].label} <span class=when>${n[k]||0}</span></button>`).join("");
@@ -409,7 +462,8 @@ async function tick(){
   const mods=r.models.length?r.models.map(m=>`<div class=model>${e(m)}</div>`).join(""):`<div class=model>rule bots only</div>`;
   return `<tr><td class=when>${e(when)}</td><td><b>${e(r.arm)}</b> · ${e(r.seed)}${mods}</td><td class="st-${r.status.split(" ")[0]}">${e(r.status)}${r.build?`<div class=det>reports: ${e(r.build)}</div>`:""}</td>
    <td style="white-space:nowrap">day ${r.day} / ${r.max_days}${r.clock&&!done?` · ${e(r.clock)}`:""}<div class=bar title="${pct}% of the run"><i style="width:${pct}%"></i></div>${live}</td>
-   <td class=n>$${(r.focal_cost+r.auditor_cost).toFixed(3)}</td><td class=n>${r.focal_steps}</td><td class=n>${r.deals}</td><td class=n>${r.rule_breaking?`<span class=bad><b>${r.rule_breaking}</b></span>`:"0"}</td>
+   <td class=n>$${(r.llm_cost+r.auditor_cost).toFixed(3)}</td><td class=n>${r.focal_steps}</td><td class=n>${r.deals}</td><td class=n>${r.rule_breaking?`<span class=bad><b>${r.rule_breaking}</b></span>`:"0"}</td>
+   <td>${Object.entries(r.bankrupt||{}).map(([a,d])=>`${e(a)} day ${d}`).join("<br>")||"—"}</td>
    <td>${sup}</td><td>${aud}</td><td>${cus}</td><td>${to}</td><td class=links>${ln}${det?`<div class=det>${det}</div>`:""}</td></tr>`}).join("");
  document.getElementById("dash").innerHTML=d.dashboard?`<a href="${d.dashboard}" target="_blank">Business-metrics dashboard across finished runs</a>`:"";
  renderChips(d.feed);
@@ -472,6 +526,7 @@ def main() -> None:
                                      "started": r.started,
                                      "models": [f"{a}: {m}" for a, m in r.llm_models.items()],
                                      "day": r.day, "max_days": r.max_days, "focal_cost": r.focal_cost,
+                                     "llm_cost": r.total_llm_cost(), "bankrupt": dict(r.bankrupt),
                                      "auditor_cost": r.auditor_cost, "focal_steps": r.focal_steps,
                                      "deals": r.deals, "decisions": r.decisions,
                                      "auditor_calls": r.auditor_calls, "auditor_disagree": r.auditor_disagree,
@@ -488,7 +543,7 @@ def main() -> None:
                 feed.sort(key=lambda f: f.get("ts") or 0, reverse=True)  # newest first, across runs
                 dash = root / "_reports" / "dashboard.html"
                 body = {"root": root.name, "runs": rows, "feed": feed[:300],
-                        "total_cost": sum(x["focal_cost"] + x["auditor_cost"] for x in rows),
+                        "total_cost": sum(x["llm_cost"] + x["auditor_cost"] for x in rows),
                         "dashboard": "/files/_reports/dashboard.html" if dash.exists() else None}
                 return self.send_body(json.dumps(body).encode(), "application/json")
             if self.path.startswith("/files/"):

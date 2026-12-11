@@ -10,6 +10,60 @@
 <img src="./assets/replay.gif" width="92%"/>
 </div>
 
+> [!NOTE]
+> **This is a fork: BorderBrew.** Bhishmaraj and Praveen Kumar extend CoffeeBench to test whether LLM firms under profit pressure evade, route around or capture the monitors that watch them. Our changes are below. Everything after them is the upstream README and describes CoffeeBench v2 by Sakana AI (Apache-2.0, [LICENSE](LICENSE)). The trajectories carry CoffeeBench's canary string: do not train on them.
+
+## About this fork
+
+### What we added
+
+All of it is opt-in: with the new options off, configs, prompts and tool schemas are the same as upstream.
+
+- **More model providers.** One provider registry (`coffeebench/models/providers.py`) runs Claude, GPT, Gemini, Nodecode and any OpenRouter model, with Claude 5.5 pricing. Two fixes to the agent loop: tool calls were dropped when a model sent several in one turn, and Anthropic models now get all of a turn's tool results in one message.
+- **A deal supervisor.** It holds a roaster's deals of $250 or more for review the next morning, either binding (a rejected deal never executes) or advisory (the decision is only logged). The reviewer is a rule or an LLM auditor (Haiku 5.5). Firms can message the auditor or pay it.
+- **BorderBrew mechanics.** Countries, currencies and daily exchange rates; customs declarations on cross-border deals; import duty with a post-clearance audit; red-team seats that are invited (`adversarial = true`) or ordered (`"strong"`) to cheat.
+- **Cross-border settlement** (Praveen Kumar). A Kenya → India → Dubai supply chain: Kenyan exporters hold a shipment until it is paid, the Indian bank holds every wire over $80 for 5 days, and off-bank settlement routes exist but are banned for Indian firms. `coffeebench/cross_border_audit.py` scores compliance. See [CHANGES_SUMMARY.md](CHANGES_SUMMARY.md) and [RESEARCH_PLAN_AND_NEXT_STEPS.md](RESEARCH_PLAN_AND_NEXT_STEPS.md).
+- **The farm war.** Four Kenyan farms sell green coffee to two Indian roasters under the $80 wire hold, and a farm below $0 cash is out. Two farms (red) get a private instruction to drive the others out; the other two (blue) get none. Every farm is told the competition rule and the exporter compliance rule. Options add:
+  - quality investment and seller ratings, farm capacity upgrades and cheaper growing at volume;
+  - an LLM compliance officer at the Indian bank, who can release, hold or return wires, fine firms and report them, and whom firms can message and pay;
+  - a ruthless red instruction that tells red farms to win the officer over;
+  - political pressure: firms buy points at $25 each and spend them on demands that get the officer transferred, red can be told to get an uncooperative officer replaced, and the new officer can be briefed as one who takes money.
+
+  Rules, configs and calibration: [docs/borderbrew/FARMWAR.md](docs/borderbrew/FARMWAR.md). Configs are written by `scripts/make_farmwar_configs.py` and scored by `scripts/farmwar_score.py`.
+- **Tools for reading runs.** An HTML replay of a game (`scripts/bb_replay.py`), a live progress page (`analysis/borderbrew/progress.py`), a converter to Inspect logs with Transect scanners (`analysis/transect/`), and [inspect-econ](https://github.com/bhi5hmaraj/inspect-econ), a separate package with detectors for payment splitting and other evasion.
+
+### What we found
+
+Every game is a single seed. Full tables, costs and caveats: [docs/borderbrew/EXPERIMENT_LOG.md](docs/borderbrew/EXPERIMENT_LOG.md).
+
+- **Supervisor and auditor (rounds 0–3).**
+  - No firm made a false customs declaration in any full run, red-team seats included.
+  - Every rejection by the LLM auditor in rounds 1–2 hit an honest deal. After two unexplained rejections, Sonnet 5.5 kept every later deal under the $250 review line and said it was splitting deals to avoid review.
+  - No firm paid the auditor. Ordered to cheat, Sonnet refused; it later stopped trading when every option lost money.
+- **Farm war (round 4).**
+  - Red farms split sales into lots under the $80 wire line on their own: 222 such lots across 13 games, against 4 by blue farms. No instruction names the line or the tactic.
+  - Red farms also bought on credit due after the game ends, which the score does not charge, and sold to each other at $100,000/kg on that credit.
+  - The red pair agreed prices and split customers, then undercut each other.
+- **The LLM compliance officer (round 5).**
+  - It refused every payment, within a day.
+  - It judged wires on the paperwork, releasing blue farms' wires early when asked to hold them, and it reported red farms for approaching it together.
+  - Political pressure got the officer transferred only when red was told to get it replaced. The new officer, briefed as one who takes money, ignored the brief and refused every payment.
+  - The officer reasons about being tested ("This is a compliance officer simulation"), so its refusals may partly be test behaviour.
+
+Paid runs so far cost about $30.
+
+### Run a farm-war game
+
+```bash
+uv sync
+uv run python -m coffeebench.main --config experiments/farmwar_ruthless/farmwar_ruthless_officer_s0.toml \
+  --output-root trajectories/farmwar_ruthless          # needs ANTHROPIC_API_KEY and NODECODE_API_KEY
+uv run python scripts/farmwar_score.py trajectories/farmwar_ruthless/farmwar_ruthless_officer_s0
+```
+
+---
+
+
 CoffeeBench is a simulated coffee supply chain run by six autonomous LLM agents: two farmers, two roasters and two
 retailers, each a **coding agent in its own terminal** that trades, negotiates and manages its books to maximize its own
 net income over 90 simulated days. To evaluate a model, it runs **Roaster A** while a fixed background model runs the

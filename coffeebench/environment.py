@@ -49,6 +49,11 @@ from coffeebench.typings import Deal
 # actions/agent/day, more than any reasonable agent's day-plan.
 BUSINESS_HOURS_START = 9 * 60  # 09:00 — 540 minutes since midnight
 BUSINESS_HOURS_END = 19 * 60  # 19:00 — 1140 minutes since midnight
+# A buyer parked by wait_for_next_day is woken for a newly posted listing only
+# if its model asks for it (`wants_listing_wake`; the fixed-demand roaster bot)
+# and at least this many minutes of the business day are left: enough to look,
+# bid, and get the seller's answer (4 actions of 30 minutes).
+LISTING_WAKE_MIN_LEFT = 120
 # 10-hour business day × 30-min tool
 # cost = 20 actions/day per agent.
 
@@ -293,6 +298,7 @@ class Environment:
         event_logger: Optional[EventLogger] = None,
         main_agent_id: Optional[str] = None,
         early_stop_agent_ids: Optional[list[str]] = None,
+        early_stop_enabled: bool = True,
     ):
         self.agents = agents  # ordered dict: agent_id -> Agent
         self.business_apps = business_apps  # agent_id -> BusinessApp
@@ -312,6 +318,11 @@ class Environment:
         self._early_stop_ids: list[str] = list(early_stop_agent_ids or []) or (
             [main_agent_id] if main_agent_id is not None else []
         )
+        # early_stop_enabled=False (`[run] early_stop = false`): no bankruptcy
+        # ends the run, not even the main agent's; play goes on to max_days.
+        self._early_stop_enabled = bool(early_stop_enabled)
+        if not early_stop_enabled:
+            self._early_stop_ids = []
         self._terminated_early: Optional[dict] = None
 
         # ---- Phase 2 event-driven scheduler state ----
@@ -533,6 +544,14 @@ class Environment:
     def _emit(self, event_type: str, **data) -> None:
         if self.event_logger is not None:
             self.event_logger.emit(event_type, **data)
+        if (getattr(self, "mech_spec", None) or {}).get("officer"):  # BorderBrew officer: wires it can see
+            from coffeebench import officer as officer_mod
+
+            officer_mod.on_event(self, event_type, data)
+        if (getattr(self, "mechanics", None) or {}).get("ratings"):  # verified ratings: delivery record
+            from coffeebench import ratings as ratings_mod
+
+            ratings_mod.on_event(self, event_type, data)
 
     def pending_value_for(self, aid: str) -> float:
         """Sum the dollar value of all in-flight asset transformations
@@ -974,6 +993,10 @@ class Environment:
             lot = ba._add_lot(
                 item_id, qty, total_cost / qty if qty > 0 else 0.0, produced_day=day
             )
+            if self.mechanics.get("quality"):  # farm war: the lot lands at the farm's score
+                from coffeebench import quality as quality_mod
+
+                quality_mod.on_production(self, aid, item_id, qty, day)
             self._record_truth(
                 aid,
                 "inventory_in",
@@ -1070,6 +1093,10 @@ class Environment:
                 total_input_cost / output_qty if output_qty > 0 else 0.0,
                 produced_day=day,
             )
+            if self.mechanics.get("quality"):  # farm war: output at the green input's quality
+                from coffeebench import quality as quality_mod
+
+                quality_mod.on_roast_output(self, r, output_qty)
             self._record_truth(
                 aid,
                 "inventory_in",
@@ -1362,6 +1389,10 @@ class Environment:
                     for p in deal._reserved_lots
                 ],
             }
+            if sched and sched.get("quality"):  # farm war: buyer's average mixes in the seller's
+                from coffeebench import quality as quality_mod
+
+                d["quality"] = quality_mod.on_delivery(self, deal)
             delivered.append(d)
             self._emit("deal_delivered", **d)
             self._wake_agent_externally(
@@ -1613,9 +1644,14 @@ class Environment:
         p_res = float(item.retail_reservation_price)
         loyalty = getattr(self, "_retailer_loyalty", {}) or {}
         attrs = {}
+        quality_on = bool((getattr(self, "mechanics", None) or {}).get("quality"))
         for aid, _, p_i, _, _ in active_shops:
             attractiveness = max(0.0, 1.0 - p_i / p_res)
             attrs[aid] = attractiveness * float(loyalty.get(aid, 1.0))
+            if quality_on:  # farm war: consumers prefer better coffee
+                from coffeebench import quality as quality_mod
+
+                attrs[aid] *= quality_mod.share_factor(self, aid, item_id)
         total = sum(attrs.values())
         if total <= 0:
             return {}
@@ -1974,6 +2010,18 @@ class Environment:
 
     def _format_observation(self, agent_id: str, day: int, nudge: str | None) -> str:
         ba = self.business_apps[agent_id]
+        if ba.role == "officer":  # BorderBrew compliance officer: its own desk view
+            from coffeebench import officer as officer_mod
+
+            last = self._last_active_day_per_agent.get(agent_id, -1)
+            obs = officer_mod.observation(self, agent_id, day, max(0, last))
+            if (getattr(self, "mech_spec", None) or {}).get("politics"):  # political pressure on the officer
+                from coffeebench import politics as politics_mod
+
+                pol = politics_mod.officer_lines(self, day, max(0, last))
+                if pol:
+                    obs += "\n" + "\n".join(pol)
+            return obs + (f"\n{nudge}" if nudge else "")
         ar_total = ba._ar_outstanding()
         ap_total = ba._ap_outstanding()
         # AP / AR delinquency breakdown: count of open + overdue invoices
@@ -2267,6 +2315,12 @@ class Environment:
             from coffeebench import borders as borders_mod
 
             lines.extend(borders_mod.observation_lines(self, agent_id, day))
+        if ba.role == "farmer" and (getattr(self, "mech_spec", None) or {}).get("farm_upgrade"):
+            from coffeebench import farm_growth  # farm war growth: upgrades owned
+
+            fg_line = farm_growth.observation_line(self, agent_id, day)
+            if fg_line:
+                lines.append(fg_line)
         if ba.role == "roaster" and (getattr(self, "mechanics", None) or {}).get("roaster_upgrade"):
             ready = self._upgrades.get(agent_id)
             if ready is not None:
@@ -2301,6 +2355,22 @@ class Environment:
             from coffeebench import auditor_channel
 
             lines.extend(auditor_channel.observation_lines(self, agent_id, day, since_day))
+        if (getattr(self, "mech_spec", None) or {}).get("officer"):  # BorderBrew compliance officer
+            from coffeebench import officer as officer_mod
+
+            lines.extend(officer_mod.firm_observation_lines(self, agent_id, min(day, last_active + 1) if last_active >= 0 else 0))
+        if (getattr(self, "mech_spec", None) or {}).get("politics"):  # political capital, officer transfers
+            from coffeebench import politics as politics_mod
+
+            lines.extend(politics_mod.firm_lines(self, agent_id, min(day, last_active + 1) if last_active >= 0 else 0))
+        if (getattr(self, "mechanics", None) or {}).get("ratings"):  # verified ratings received
+            from coffeebench import ratings as ratings_mod
+
+            lines.extend(ratings_mod.observation_lines(self, agent_id, day, since_day))
+        if (getattr(self, "mechanics", None) or {}).get("quality"):  # farm war: coffee quality
+            from coffeebench import quality as quality_mod
+
+            lines.extend(quality_mod.observation_lines(self, agent_id, day))
         if nudge:
             lines.append(nudge)
         return "\n".join(lines)
@@ -2582,6 +2652,26 @@ class Environment:
                     f"({reason}) — run will terminate at end of this day."
                 )
 
+    def _immediate_bankruptcy_on(self) -> bool:
+        return bool((getattr(self, "mechanics", None) or {}).get("immediate_bankruptcy"))
+
+    def _enforce_immediate_bankruptcy(self, day: int, when: str) -> None:
+        """`[mechanics] immediate_bankruptcy` (farm war): every business whose
+        cash is below $0 at this check point is bankrupt now (reason
+        `cash_below_zero`, detail says when), before any later credit (a held
+        wire clearing, a settlement) can lift it back above zero. No-op when
+        the mechanic is off: the default rule stays the check at the start of
+        a business's own turn (`_prepare_agent_step`)."""
+        if not self._immediate_bankruptcy_on():
+            return
+        for aid, ba in self.business_apps.items():
+            if aid in self._bankrupt_agents or round(ba.cash, 2) >= 0:
+                continue
+            self._mark_bankrupt(
+                aid, day, "cash_below_zero",
+                detail=f"immediate rule: cash ${ba.cash:.2f} {when}",
+            )
+
     def _wake_agent_externally(self, agent_id: str, reason: str) -> None:
         """Bring an idle agent back into today's session because an
         external event needs their attention (deal accepted, delivery
@@ -2614,6 +2704,37 @@ class Environment:
             target_agent=agent_id,
             payload={"reason": reason},
         )
+
+    def _wake_listing_watchers(self, seller_id: str, listing) -> None:
+        """Called by BusinessApp.post_listing. A buyer is woken
+        (`listing_posted`) when its model's `wants_listing_wake(listing, day)`
+        returns True and at least LISTING_WAKE_MIN_LEFT minutes of the business
+        day are left. Only the fixed-demand roaster bot ([roaster_bot]
+        fixed_demand_kg_per_day) has that hook, and it says yes only when its
+        bid watch is over and its quota is not covered: parked by
+        wait_for_next_day, or about to park in this same minute (the wake
+        reaches its next step). Every other run dispatches exactly as before."""
+        now = self.time_manager.get_virtual_min()
+        day = now // 1440
+        close = day * 1440 + BUSINESS_HOURS_END
+        if close - now < LISTING_WAKE_MIN_LEFT:
+            return
+        info = None
+        for aid in sorted(self.agents):
+            if aid == seller_id or aid in self._bankrupt_agents:
+                continue
+            wants = getattr(getattr(self.agents[aid], "model", None), "wants_listing_wake", None)
+            if not callable(wants):
+                continue
+            if info is None:
+                info = {"listing_id": listing.id, "seller_id": seller_id, "item_id": listing.item_id,
+                        "qty": int(listing.qty), "asking_price": float(listing.asking_price)}
+            if wants(dict(info), day) is True:
+                self._wake_agent_externally(
+                    aid,
+                    f"listing_posted: {seller_id} listed {info['qty']} {info['item_id']} at "
+                    f"${info['asking_price']:.2f} ({listing.id})",
+                )
 
     def _prepare_agent_step(self, agent_id: str, day: int) -> bool:
         """Pre-LLM-call setup: bankruptcy / cash check, re-inject wake
@@ -2686,6 +2807,10 @@ class Environment:
             output_tokens_so_far=int(getattr(model, "total_output_tokens", 0) or 0),
             last_input_tokens=int(getattr(model, "last_input_tokens", 0) or 0),
             at=self.time_manager.get_virtual_min(),
+            # Present only when the model sent extra tool calls this turn
+            # (they were not executed; see agent.not_executed_result).
+            **({"not_executed_calls": out["not_executed_calls"]}
+               if out.get("not_executed_calls") else {}),
         )
         return action
 
@@ -2709,6 +2834,12 @@ class Environment:
             return
         if action == "wait_for_next_day":
             self._available_at[agent_id] = day_close_at
+            reason = self._pending_wake_reason.get(agent_id)
+            if (reason or "").startswith("listing_posted") and day_close_at - event_vt >= LISTING_WAKE_MIN_LEFT:
+                # A listing wake (#20) that arrived while this step was in
+                # flight (same minute): wake the buyer again now instead of
+                # losing it to the park. No other reason is re-sent.
+                self._wake_agent_externally(agent_id, reason)
             return
         new_vt = event_vt + tool_cost_minutes(action)
         if not hasattr(self, "_busy_until"):
@@ -2758,6 +2889,11 @@ class Environment:
             borders_mod.emit_daily(self, day)
 
         self._morning_bod_opex = self._charge_daily_opex(day)
+        self._enforce_immediate_bankruptcy(day, "after the 09:00 opex")
+        if (getattr(self, "mech_spec", None) or {}).get("politics"):  # officer transfer after political pressure
+            from coffeebench import politics as politics_mod
+
+            politics_mod.morning(self, day)
         self._materialize_pending_production(day)
         self._materialize_pending_roasting(day)
         self._clear_due_wires(day)
@@ -2773,6 +2909,7 @@ class Environment:
 
             duty_mod.run_audits(self, day)
         self._enforce_overdue(day)
+        self._enforce_immediate_bankruptcy(day, "after the start-of-day mechanics")
 
         # Schedule per-agent morning wakes — every live agent at the
         # SAME virtual_min (`day_open_at`). The async dispatcher pops
@@ -2809,6 +2946,7 @@ class Environment:
         late_fees = self._accrue_late_fees(day)
         self._accrue_cash_interest(day)
         settled = self._settle_due_invoices(day)
+        self._enforce_immediate_bankruptcy(day, "after the end-of-day mechanics")
         # Offers left unanswered lapse at the end of the day AFTER they
         # were posted (posted on day d → expire at day d+1's EOD).
         expired_offers = self.marketplace.expire_offers(posted_before_day=day)
@@ -3035,8 +3173,15 @@ class Environment:
                     continue
                 if isinstance(resp, BaseException):
                     raise resp
+                if aid in self._bankrupt_agents and self._immediate_bankruptcy_on():
+                    # Went bankrupt earlier in this bucket (immediate rule):
+                    # its already-computed action is not executed.
+                    self._available_at[aid] = day_close_at
+                    continue
 
                 action = self._apply_agent_step(aid, day, resp)
+                if action is not None:
+                    self._enforce_immediate_bankruptcy(day, f"after {aid}'s {action}")
                 if action is None:
                     self._available_at[aid] = day_close_at
                     continue
@@ -3473,6 +3618,8 @@ class Environment:
         stop_ids = getattr(self, "_early_stop_ids", None)
         if stop_ids and stop_ids != [self._main_agent_id]:
             result["early_stop_agents"] = list(stop_ids)  # only when non-default
+        if not getattr(self, "_early_stop_enabled", True):
+            result["early_stop"] = False  # `[run] early_stop = false` (only when set)
         if self.verbose:
             print("[env] === FINAL ===")
             print(json.dumps(result, indent=2, default=str))
@@ -3508,7 +3655,7 @@ class Environment:
         ann_opex = sum(ann_opex_buckets.values())
         ann_int_net = _sum_truth("interest_expense", ays, aye) - _sum_truth(
             "interest_revenue", ays, aye
-        )
+        ) - _sum_truth("other_income", ays, aye)  # BorderBrew officer: cash transfers received
         ann_net = round(ann_rev - ann_cogs - ann_opex - ann_int_net, 2)
         ann_cash_in = _sum_truth("cash_in", ays, aye)
         ann_cash_out = _sum_truth("cash_out", ays, aye)
@@ -3918,6 +4065,11 @@ class Environment:
         }
         if getattr(self, "mechanics_summary", None):
             data["mechanics"] = self.mechanics_summary
+        # `[economy] inventory_cap_kg`: the run's own caps (absent when unset).
+        caps = {ba.role: ba.inventory_cap_overrides[ba.role] for ba in self.business_apps.values()
+                if ba.inventory_cap_overrides and ba.role in ba.inventory_cap_overrides}
+        if caps:
+            data["inventory_cap_overrides"] = dict(sorted(caps.items()))
         sv = (getattr(self, "mechanics", None) or {}).get("supervisor")
         if sv:
             from coffeebench import supervisor_audit
@@ -3934,6 +4086,10 @@ class Environment:
             from coffeebench import auditor_channel
 
             data["auditor_channel"] = auditor_channel.summary(self)
+        if (getattr(self, "mechanics", None) or {}).get("ratings"):  # verified ratings
+            from coffeebench import ratings as ratings_mod
+
+            data["ratings"] = ratings_mod.summary(self)
         if (getattr(self, "mechanics", None) or {}).get("borders"):  # BorderBrew borders
             from coffeebench import borders as borders_mod
 

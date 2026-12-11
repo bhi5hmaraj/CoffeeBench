@@ -41,6 +41,7 @@ READ_ONLY_TOOLS = {
     "view_inventory", "view_messages", "view_payables", "view_receivables",
     "view_trial_balance", "view_consumer_sales", "view_market_aggregate",
     "read_message",
+    "view_ratings",  # [mechanics.ratings]
 }
 
 

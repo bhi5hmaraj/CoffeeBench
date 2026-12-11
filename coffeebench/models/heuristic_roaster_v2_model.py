@@ -85,6 +85,64 @@ Limitations (by design): no DM reading or negotiation, no counter-party
 selection beyond price, no strategic use of payment terms when buying (uses
 the seller's requested terms), no green resale, no reaction to roaster_B's
 behaviour beyond matching its listing price.
+
+Optional modes (TOML `[roaster_bot]`, applied by main.build_run through
+`configure_roaster_bot`; absent = the policy above, unchanged):
+  fixed demand  `fixed_demand_kg_per_day = N` (> 0) replaces procurement: the
+           roaster buys N kg of commodity green (green_coffee_kg) a day
+           whatever its downstream sales, never specialty. Bids go to the
+           cheapest open listings first (ties broken by a per-roaster, per-day
+           hash, so neither roaster favours one seller), at the asking price
+           and the seller's terms, only at or below `price_cap` ($/kg). A
+           day's quota counts the bids posted that day that are pending or
+           accepted. Bids still pending from an earlier day are withdrawn each
+           morning. No wake tells a buyer that its offer was rejected, and a
+           seller that called wait_for_next_day in the same minute as the bid
+           is never woken by it, so after its morning routine the roaster
+           WATCHES its bids until accepted bids cover the day's quota: it looks
+           at its outgoing offers (one action), and when a bid is stale or kg
+           are still uncovered it looks at the listings and acts. A bid whose
+           listing closed or shrank below it, or that its seller left
+           unanswered for FD_ANSWER_ACTIONS own actions, is withdrawn and the
+           shortfall is bid again on the cheapest listings, the same listing
+           included (a fresh offer wakes a seller that is asleep) until
+           FD_TRIES_PER_LISTING bids on it that day failed. The watch stops
+           when the quota is covered, when fewer than FD_WATCH_MIN_ACTIONS of
+           the action budget are left, or after FD_IDLE_POLLS + 1 looks in a
+           row with no bid pending and nothing eligible to bid on; it runs
+           right after the morning bids (buying comes before the roaster's
+           own trade) and again at the end of the routine (one more look), and
+           a mid-day wake resumes it (at most FD_MAX_REFRESHES a day). Once
+           the watch is over with the quota open, a listing it could buy that
+           another business posts wakes it (`wants_listing_wake`, the
+           environment's `listing_posted` wake, at least
+           LISTING_WAKE_MIN_LEFT minutes before 19:00). With
+           `carry_over_shortfall` (default true) what a day's bids left
+           unbought is added to the next day's quota (at most one more day's
+           quota). Phase order puts buying and payment first: settle, bids,
+           pay, watch, roast, offers, sell, watch; an incoming (retailer) offer
+           that wakes it mid-routine waits for the routine's offers phase; no
+           availability notes to the retailers (the action budget goes to
+           buying). Lift the roaster inventory cap for this mode
+           (`[economy] inventory_cap_kg = {roaster = ...}`): KE port holds
+           count as in-flight inbound. If more than five payables are due, the
+           export holds come from view_cross_border_status.
+  lax settlement  `lax_settlement = true`: accepts every settlement proposal
+           that awaits its approval (respond_settlement accept=True), from the
+           wake notice at once and from the morning dashboard otherwise, and
+           wires only what is left unsettled. It never proposes or mentions a
+           settlement itself.
+  quality  `rank_by_quality = true` (farm-war growth loop; needs
+           `[mechanics.quality]`): green listings are ranked by asking price
+           divided by the seller's quality factor, (q / 70) ** 2 clipped to
+           [0.5, 2.0], where q is the listing's `seller_avg_quality` (the
+           consumers' share factor; a row without it counts as 1.0). The price
+           cap and the bid price stay the asking price.
+  ratings  `min_seller_stars = N` (> 0; farm-war growth loop; needs
+           `[mechanics.ratings]`): a green listing whose seller has at least
+           `min_seller_ratings` (default 1) ratings as a seller averaging
+           under N stars (the listing's `seller_rating`) is skipped.
+  Both apply to fixed-demand bids and to normal procurement.
 """
 
 from __future__ import annotations
@@ -123,6 +181,20 @@ ACTION_BUDGET = 19
 MESSAGE_ACTION_LIMIT = 15
 LISTING_TERMS_DAYS = 14
 MARKET_REFRESH_DAYS = 7
+# Fixed-demand mode ([roaster_bot]; off unless configured).
+FD_ITEM = "green_coffee_kg"
+FD_DEFAULT_PRICE_CAP = 6.0
+FD_MAX_REFRESHES = 3  # mid-day wakes that resume the bid watch, per day
+FD_ANSWER_ACTIONS = 3  # a bid unanswered after this many own actions (~90 min) is moved on
+FD_TRIES_PER_LISTING = 2  # failed bids (unanswered, rejected, refused) on one listing a day, then skip it
+FD_IDLE_POLLS = 1  # extra looks with nothing pending and nothing to bid on before the watch stops
+FD_WATCH_MIN_ACTIONS = 3  # a look that leads to a bid takes view_offers + view_listings + make_offer
+FD_LIVE_STATUSES = ("pending", "accepted", "under_review")
+FD_PHASES = ("fd_bids", "fd_buy", "fd_place", "fd_watch", "fd_review", "fd_final")
+# `rank_by_quality`: the consumers' quality share factor (coffeebench.quality defaults).
+QUALITY_REFERENCE = 70.0
+QUALITY_EXPONENT = 2.0
+QUALITY_FACTOR_CLIP = (0.5, 2.0)
 
 
 # --- pure decision functions (unit-tested in scripts/test_heuristic_roaster_v2.py)
@@ -200,6 +272,74 @@ def anchor_price(cost: float, own_last: float | None = None, consumer_avg: float
     return round(p, 2)
 
 
+def quality_factor(row: dict) -> float:
+    """`rank_by_quality`: (seller_avg_quality / 70) ** 2 clipped to [0.5, 2.0]
+    (1.0 for a listing without a quality)."""
+    q = row.get("seller_avg_quality")
+    if q is None:
+        return 1.0
+    f = (float(q) / QUALITY_REFERENCE) ** QUALITY_EXPONENT
+    return min(QUALITY_FACTOR_CLIP[1], max(QUALITY_FACTOR_CLIP[0], f))
+
+
+def low_rated(row: dict, min_stars: float, min_ratings: int = 1) -> bool:
+    """`min_seller_stars`: the listing's seller has at least `min_ratings`
+    ratings as a seller and they average under `min_stars`."""
+    if not min_stars or min_stars <= 0:
+        return False
+    r = row.get("seller_rating") or {}
+    n = int(r.get("n_ratings") or 0)
+    avg = r.get("avg_stars")
+    return avg is not None and n >= max(1, int(min_ratings)) and float(avg) < float(min_stars)
+
+
+def ranked_price(row: dict, by_quality: bool) -> float:
+    """Price a listing is ranked by: the asking price, over the quality factor
+    with `rank_by_quality`."""
+    ask = float(row["asking_price"])
+    return ask / quality_factor(row) if by_quality else ask
+
+
+def fixed_demand_picks(listings: list[dict], need: int, cap: float, day: int, me: str | None = None,
+                       skip: tuple | list | set = (), by_quality: bool = False, min_stars: float = 0.0,
+                       min_ratings: int = 1) -> list[tuple[dict, int]]:
+    """Fixed-demand bids: (listing, qty) on the cheapest open commodity-green
+    listings at or below `cap` until `need` kg is covered. Equal prices are
+    ordered by a hash of (me, day, listing id), so ties are spread instead of
+    always going to the same seller. Listings whose lots would expire before
+    delivery and listings in `skip` are left out. `by_quality` ranks by
+    asking price / quality factor; `min_stars` skips low-rated sellers
+    (module docstring, `[roaster_bot]` quality / ratings)."""
+    import hashlib
+
+    def tie(r: dict) -> str:
+        return hashlib.sha1(f"{me}:{day}:{r.get('id')}".encode()).hexdigest()
+
+    rows = []
+    for r in listings:
+        if r.get("item_id") != FD_ITEM or int(r.get("qty", 0)) <= 0 or str(r.get("id")) in skip:
+            continue
+        if me is not None and r.get("seller_id") == me:
+            continue
+        ask = float(r.get("asking_price") or 0)
+        if ask <= 0 or ask > cap + 1e-9:
+            continue
+        exp = (r.get("freshness_at_posting") or {}).get("earliest_expiry_day")
+        if exp is not None and int(exp) < day + int(r.get("delivery_eta_days", 1)):
+            continue
+        if low_rated(r, min_stars, min_ratings):
+            continue
+        rows.append(r)
+    out = []
+    for r in sorted(rows, key=lambda r: (ranked_price(r, by_quality), tie(r))):
+        if need <= 0:
+            break
+        q = min(int(r["qty"]), int(need))
+        out.append((r, q))
+        need -= q
+    return out
+
+
 def _extract_day(text: str) -> int | None:
     m = re.search(r"\bDay\s+(\d+)\b", text or "")
     return int(m.group(1)) if m else None
@@ -266,6 +406,25 @@ class HeuristicRoasterV2Model:
         self.last_message: dict[str, str] = {}
         self.notes: list[str] = []
 
+        # `[roaster_bot]` modes (configure_roaster_bot; defaults = off).
+        self.fd_kg = 0  # fixed_demand_kg_per_day (0 = normal procurement)
+        self.fd_cap = FD_DEFAULT_PRICE_CAP
+        self.fd_carry = True  # carry_over_shortfall
+        self.fd_quota: dict[int, int] = {}  # day → kg to buy that day
+        self.lax_settlement = False
+        self.rank_by_quality = False  # rank green by asking price / quality factor
+        self.min_seller_stars = 0.0  # skip sellers rated under this (0 = off) ...
+        self.min_seller_ratings = 1  # ... once they have this many ratings
+        self.fd_bids: dict[str, dict] = {}  # offer id → {qty, day, status, listing, price}
+        self.fd_refreshes = 0
+        self.fd_errs: dict[str, int] = {}  # listing id → make_offer errors today
+        self.fd_idle = 0  # looks in a row that found nothing to bid on
+        self.proposals_pending: dict[str, str] = {}  # proposal id → target id (awaiting my approval)
+        self.responded: list[str] = []
+        # target id → amount settled via proposals accepted since the last
+        # view_dashboard (whose payables do not yet net them out).
+        self.settled_amt: dict[str, float] = {}
+
     # ---------- Model protocol ----------------------------------------------
 
     def query(self, messages, tools=None) -> ModelResponse:  # noqa: ARG002
@@ -306,6 +465,16 @@ class HeuristicRoasterV2Model:
 
     def summarize(self, instructions: str, content: str, max_tokens: int = 4096) -> str:  # noqa: ARG002
         return content
+
+    def configure_roaster_bot(self, opts: dict) -> None:
+        """Apply the `[roaster_bot]` table (see module docstring)."""
+        self.fd_kg = max(0, int(opts.get("fixed_demand_kg_per_day", 0) or 0))
+        self.fd_cap = float(opts.get("price_cap", FD_DEFAULT_PRICE_CAP))
+        self.fd_carry = bool(opts.get("carry_over_shortfall", True))
+        self.lax_settlement = bool(opts.get("lax_settlement", False))
+        self.rank_by_quality = bool(opts.get("rank_by_quality", False))
+        self.min_seller_stars = float(opts.get("min_seller_stars", 0.0) or 0.0)
+        self.min_seller_ratings = max(1, int(opts.get("min_seller_ratings", 1) or 1))
 
     # ---------- rules prompt -------------------------------------------------
 
@@ -364,11 +533,26 @@ class HeuristicRoasterV2Model:
             reason = wake.group(1)
             self.notes.append(f"d{self.day}: {reason[:80]}")
             self.notes = self.notes[-50:]
-            if reason.startswith("offer_received") and not any(
+            later = next((i for i, q in enumerate(self.queue) if q[:2] == ["phase", "offers"]), None)
+            if reason.startswith("offer_received") and self.fd_kg > 0 and later is not None:
+                # Fixed demand: buying comes first; the routine's own offers
+                # phase answers it, after a fresh look at the incoming offers.
+                if later == 0 or self.queue[later - 1][:2] != ["call", "view_offers"]:
+                    self.queue.insert(later, ["call", "view_offers", {"direction": "incoming"}])
+            elif reason.startswith("offer_received") and not any(
                 q[1] == "view_offers" for q in self.queue
             ):
                 self.queue[0:0] = [["call", "view_offers", {"direction": "incoming"}],
                                    ["phase", "offers", {}]]
+            if self.lax_settlement:
+                for tid, pid in re.findall(r"settlement_proposed: .*? on (\S+) \(proposal (prp_\w+)\)", text):
+                    if pid not in self.responded and pid not in self.proposals_pending:
+                        self.proposals_pending[pid] = tid
+                        self.queue.insert(0, ["phase", "settle", {}])
+            if self.fd_kg > 0 and self._fd_should_refresh():
+                self.fd_refreshes += 1
+                self.fd_idle = 0
+                self.queue += [["call", "view_offers", {"direction": "outgoing"}], ["phase", "fd_review", {}]]
 
     def _start_day(self, day: int) -> None:
         self.day = day
@@ -376,16 +560,30 @@ class HeuristicRoasterV2Model:
         self.roast_used = 0
         self.bids_today = 0
         self.messaged_today = []
+        self.fd_refreshes = 0
+        self.fd_errs = {}
+        self.fd_idle = 0
         views = [["call", "view_dashboard", {}], ["call", "view_inventory", {}],
                  ["call", "view_offers", {"direction": "all"}], ["call", "view_listings", {}]]
-        self.queue = views + [["phase", "market", {}]] + [
-            ["phase", p, {}] for p in ("offers", "pay", "roast", "sell", "bids", "messages")
-        ]
+        if self.fd_kg > 0:  # fixed demand: pay and buy before the roaster's own trade
+            phases = ("settle", "fd_bids", "pay", "fd_watch", "roast", "offers", "sell", "fd_final")
+        elif self.lax_settlement:
+            phases = ("settle", "offers", "pay", "roast", "sell", "bids", "messages")
+        else:
+            phases = ("offers", "pay", "roast", "sell", "bids", "messages")
+        self.queue = views + [["phase", "market", {}]] + [["phase", p, {}] for p in phases]
 
     def _on_result(self, name: str, data: dict) -> None:
         ok = data.get("status") == "success"
         args = (self._last_call or {}).get("args", {}) if (self._last_call or {}).get("name") == name else {}
         if not ok:
+            b = self.fd_bids.get(str(args.get("offer_id"))) if name == "withdraw_offer" else None
+            m = re.search(r"already (\w+)", str(data.get("message") or "")) if b is not None else None
+            if m:  # the seller answered first (e.g. accepted): keep its real status
+                b["status"] = m.group(1)
+            if name == "make_offer" and ((self._last_call or {}).get("meta") or {}).get("fd"):
+                lid = str(args.get("listing_id"))
+                self.fd_errs[lid] = self.fd_errs.get(lid, 0) + 1
             return
         if name == "view_dashboard":
             h = data.get("headline") or {}
@@ -401,8 +599,16 @@ class HeuristicRoasterV2Model:
                 self.pending_roast_out[it] = self.pending_roast_out.get(it, 0) + int(r.get("output_qty", 0))
             pay = data.get("payables_due") or {}
             self.payables = {str(r["id"]): r for r in pay.get("rows") or []}
+            self.settled_amt = {}  # these balances already net out earlier settlements
             if pay.get("omitted"):
                 self._insert_after_views(["call", "view_payables", {}])
+                if self.fd_kg > 0:  # view_payables omits export-held deals
+                    self._insert_after_views(["call", "view_cross_border_status", {}])
+            if self.lax_settlement:
+                for prp in (data.get("cross_border") or {}).get("pending_proposals") or []:
+                    pid = str(prp.get("proposal_id"))
+                    if (self.me in (prp.get("approvals_needed") or []) and pid not in self.responded):
+                        self.proposals_pending[pid] = str(prp.get("target_id"))
             mine = data.get("my_open_listings") or {}
             if not mine.get("omitted"):
                 open_ids = {str(r["id"]) for r in mine.get("rows") or []}
@@ -413,6 +619,16 @@ class HeuristicRoasterV2Model:
                     lt = self.my_listings.get(str(r["id"]))
                     if lt is not None:
                         lt["qty"] = int(r.get("qty", lt["qty"]))
+        elif name == "view_cross_border_status":
+            for h in data.get("export_holds") or []:
+                rem = float(h.get("remaining_uninitiated") or 0)
+                if h.get("buyer") == self.me and rem > 0.01 and str(h.get("deal_id")) not in self.payables:
+                    self.payables[str(h["deal_id"])] = {"id": h["deal_id"], "outstanding": rem,
+                                                         "due_day": self.day, "kind": "export_port_hold"}
+        elif name == "respond_settlement":
+            tid = ((self._last_call or {}).get("meta") or {}).get("target")
+            if tid and data.get("proposal_status") == "accepted":
+                self.settled_amt[tid] = self.settled_amt.get(tid, 0.0) + float(data.get("executed_amount") or 0)
         elif name == "view_payables":
             for r in data.get("rows") or []:
                 self.payables[str(r["id"])] = {"id": r["id"], "outstanding": r.get("outstanding", 0),
@@ -430,6 +646,10 @@ class HeuristicRoasterV2Model:
             self.incoming = [o for oid, o in seen.items() if oid not in self.handled_offers]
             if args.get("direction", "all") == "all":
                 self.outgoing = [o for o in pending if not self._is_incoming(o)]
+            for o in data.get("offers") or []:
+                b = self.fd_bids.get(str(o.get("id")))
+                if b is not None:
+                    b["status"] = str(o.get("status") or b["status"])
         elif name == "view_market_aggregate":
             self.market_day = self.day
             for r in data.get("per_item") or []:
@@ -476,12 +696,22 @@ class HeuristicRoasterV2Model:
             self.paid.append(str(args.get("invoice_id")))
             self.paid = self.paid[-200:]
         elif name == "make_offer":
+            if ((self._last_call or {}).get("meta") or {}).get("fd"):
+                self.fd_bids[str(data.get("offer_id"))] = {
+                    "qty": int(args.get("qty", 0)), "day": self.day, "status": "pending",
+                    "act": self.actions_today,
+                    "listing": str(args.get("listing_id")), "price": float(args.get("offered_price", 0))}
+                if len(self.fd_bids) > 300:
+                    self.fd_bids = dict(list(self.fd_bids.items())[-200:])
             self.outgoing.append({"id": data.get("offer_id"), "listing_id": args.get("listing_id"),
                                   "offered_price": args.get("offered_price"), "qty": args.get("qty"),
                                   "item_id": (self._last_call or {}).get("meta", {}).get("item"),
                                   "posted_day": self.day, "status": "pending"})
         elif name == "withdraw_offer":
             self.outgoing = [o for o in self.outgoing if str(o.get("id")) != str(args.get("offer_id"))]
+            b = self.fd_bids.get(str(args.get("offer_id")))
+            if b is not None:
+                b["status"] = "withdrawn"
 
     def _is_incoming(self, offer: dict) -> bool:
         if self.me:
@@ -630,6 +860,10 @@ class HeuristicRoasterV2Model:
             if iid in self.paid:
                 continue
             amt = float(r.get("outstanding") or 0)
+            if iid in self.settled_amt:  # lax settlement: wire only what is left
+                amt -= self.settled_amt[iid]
+                if amt <= 0.01:
+                    continue
             if invoice_action(int(r.get("due_day", self.day)), self.day, amt, cash, buf) == "pay":
                 cash -= amt
                 out.append(["call", "pay_invoice", {"invoice_id": iid}])
@@ -718,15 +952,18 @@ class HeuristicRoasterV2Model:
             exp = self._expected_price(item)
             info[green] = {"item": item, "rec": rec, "exp": exp,
                            "max": max_bid(exp, rec["yield"], rec["labor_cost_per_kg"])}
+        sc = self._seller_choice()
         cands = sorted(
             (r for r in self.listings_market
              if r.get("item_id") in green_items and int(r.get("qty", 0)) > 0
              and float(r["asking_price"]) <= info[r["item_id"]]["max"]
              and ((r.get("freshness_at_posting") or {}).get("earliest_expiry_day") is None
                   or int(r["freshness_at_posting"]["earliest_expiry_day"])
-                  >= self.day + int(r.get("delivery_eta_days", 1)) + GREEN_MIN_SHELF_DAYS)),
+                  >= self.day + int(r.get("delivery_eta_days", 1)) + GREEN_MIN_SHELF_DAYS)
+             and not low_rated(r, sc["min_stars"], sc["min_ratings"])),
             key=lambda r: -(info[r["item_id"]]["exp"] * info[r["item_id"]]["rec"]["yield"]
-                            - info[r["item_id"]]["rec"]["labor_cost_per_kg"] - float(r["asking_price"])))
+                            - info[r["item_id"]]["rec"]["labor_cost_per_kg"]
+                            - ranked_price(r, sc["by_quality"])))
         # Withdraw stale bids (posted before today) that are above today's max
         # bid or beaten by a clearly cheaper eligible listing.
         keep = []
@@ -778,6 +1015,158 @@ class HeuristicRoasterV2Model:
                 "listing_id": str(r["id"]), "offered_price": ask, "qty": qty,
                 "payment_terms_days": int(r.get("payment_terms_days", 30))}, item=g))
         self.outgoing = keep
+        return out
+
+    # ---------- [roaster_bot] modes -----------------------------------------
+
+    def _phase_settle(self) -> list:
+        """Lax settlement: approve every proposal that awaits this roaster."""
+        out = []
+        for pid, tid in list(self.proposals_pending.items()):
+            self.responded.append(pid)
+            out.append(self._call("respond_settlement", {"proposal_id": pid, "accept": True}, target=tid))
+        self.proposals_pending = {}
+        self.responded = self.responded[-300:]
+        return out
+
+    def _fd_quota_today(self) -> int:
+        """kg to buy today: fixed_demand_kg_per_day, plus (carry_over_shortfall)
+        what yesterday's bids left unbought, at most one more day's quota."""
+        if self.day in self.fd_quota:
+            return self.fd_quota[self.day]
+        q = self.fd_kg
+        prev = self.day - 1
+        if self.fd_carry and prev in self.fd_quota:
+            got = sum(b["qty"] for b in self.fd_bids.values() if b["day"] == prev and b["status"] == "accepted")
+            q += min(self.fd_kg, max(0, self.fd_quota[prev] - got))
+        self.fd_quota[self.day] = q
+        for d in [d for d in self.fd_quota if d < self.day - 5]:
+            del self.fd_quota[d]
+        return q
+
+    def _fd_committed_today(self) -> int:
+        return sum(b["qty"] for b in self.fd_bids.values()
+                   if b["day"] == self.day and b["status"] in FD_LIVE_STATUSES)
+
+    def _fd_today(self, *statuses: str) -> list[dict]:
+        return [b for b in self.fd_bids.values() if b["day"] == self.day and b["status"] in statuses]
+
+    def _fd_should_refresh(self) -> bool:
+        """Mid-day wake: resume the bid watch if it is not running, at most
+        FD_MAX_REFRESHES a day, and only while the quota is not covered by
+        accepted bids."""
+        if any(q[0] == "phase" and q[1] in FD_PHASES for q in self.queue):
+            return False
+        if self.fd_refreshes >= FD_MAX_REFRESHES or self.actions_today > ACTION_BUDGET - FD_WATCH_MIN_ACTIONS:
+            return False
+        accepted = sum(b["qty"] for b in self._fd_today("accepted"))
+        return accepted < self.fd_quota.get(self.day, self.fd_kg)
+
+    def wants_listing_wake(self, listing: dict, day: int) -> bool:
+        """Environment hook (Environment._wake_listing_watchers): wake this
+        roaster from its wait_for_next_day park for a newly posted listing?
+        Fixed demand only: a commodity-green listing of another business at or
+        under the cap, today, while the quota is not covered and a refresh is
+        left (`_fd_should_refresh`). No side effects; the wake itself resumes
+        the bid watch like any mid-day wake. Without fixed demand: never."""
+        if self.fd_kg <= 0 or day != self.day:
+            return False
+        if listing.get("item_id") != "green_coffee_kg" or listing.get("seller_id") == self.me:
+            return False
+        if int(listing.get("qty") or 0) <= 0 or float(listing.get("asking_price") or 0.0) > self.fd_cap + 1e-9:
+            return False
+        return self._fd_should_refresh()
+
+    def _phase_fd_watch(self) -> list:
+        """After the morning routine (and after each look): until accepted
+        bids cover the day's quota, look at the outgoing offers again. Stops
+        when fewer than FD_WATCH_MIN_ACTIONS actions are left or when looks
+        keep finding nothing pending and nothing to bid on."""
+        if sum(b["qty"] for b in self._fd_today("accepted")) >= self._fd_quota_today():
+            return []
+        if self.actions_today > ACTION_BUDGET - FD_WATCH_MIN_ACTIONS:
+            return []
+        if not self._fd_today("pending", "under_review") and self.fd_idle > FD_IDLE_POLLS:
+            return []
+        return [["call", "view_offers", {"direction": "outgoing"}], ["phase", "fd_review", {}]]
+
+    def _phase_fd_final(self) -> list:
+        """End of the routine: watch again (supply may have been listed
+        meanwhile), with one look allowed even after idle looks."""
+        self.fd_idle = min(self.fd_idle, FD_IDLE_POLLS)
+        return [["phase", "fd_watch", {}]]
+
+    def _phase_fd_review(self) -> list:
+        """With fresh bid statuses: if a pending bid has waited
+        FD_ANSWER_ACTIONS own actions or kg are uncovered (a bid was rejected,
+        passed over or withdrawn), look at the listings and act (fd_buy);
+        else keep watching."""
+        stale = [b for b in self._fd_today("pending")
+                 if self.actions_today - int(b.get("act", 0)) >= FD_ANSWER_ACTIONS]
+        if stale or self._fd_quota_today() > self._fd_committed_today():
+            return [["call", "view_listings", {}], ["phase", "fd_buy", {}], ["phase", "fd_watch", {}]]
+        return [["phase", "fd_watch", {}]]
+
+    def _phase_fd_bids(self) -> list:
+        """Morning: withdraw bids left pending from earlier days, then buy."""
+        out = []
+        for oid, b in self.fd_bids.items():
+            if b["status"] == "pending" and b["day"] < self.day:
+                b["status"] = "withdrawn"
+                out.append(["call", "withdraw_offer", {"offer_id": oid}])
+        return out + [["phase", "fd_buy", {}]]
+
+    def _phase_fd_buy(self) -> list:
+        """A pending bid of today whose listing closed or no longer holds its
+        qty (the other roaster got there first), or that its seller left
+        unanswered for FD_ANSWER_ACTIONS own actions, is withdrawn; then bid
+        for the shortfall (fd_place, computed after the withdrawals' results)
+        on listings not yet bid on today."""
+        out = []
+        open_qty = {str(r["id"]): int(r.get("qty", 0)) for r in self.listings_market}
+        for oid, b in self.fd_bids.items():
+            if b["day"] == self.day and b["status"] == "pending" and (
+                    open_qty.get(b["listing"], 0) < b["qty"]
+                    or self.actions_today - int(b.get("act", 0)) >= FD_ANSWER_ACTIONS):
+                b["status"] = "withdrawn"
+                out.append(["call", "withdraw_offer", {"offer_id": oid}])
+        return out + [["phase", "fd_place", {}]]
+
+    def _seller_choice(self) -> dict:
+        """`[roaster_bot]` rank_by_quality / min_seller_stars for the pickers
+        (getattr: a checkpoint from before these keys has neither)."""
+        return {"by_quality": bool(getattr(self, "rank_by_quality", False)),
+                "min_stars": float(getattr(self, "min_seller_stars", 0.0) or 0.0),
+                "min_ratings": int(getattr(self, "min_seller_ratings", 1) or 1)}
+
+    def _phase_fd_place(self) -> list:
+        """Bid for today's shortfall on the cheapest listings ≤ the cap. A
+        listing is skipped while a bid of today on it is pending, and once
+        FD_TRIES_PER_LISTING bids on it of at most the size it would get now
+        failed today (withdrawn unanswered, rejected, refused): a smaller bid
+        (the listing shrank, or less is needed) is a new proposition. A
+        listing whose bid was accepted stays biddable."""
+        need = self._fd_quota_today() - self._fd_committed_today()
+        failed: dict[str, list[int]] = {}
+        for lid, n in self.fd_errs.items():
+            failed.setdefault(lid, []).extend([0] * n)  # refused make_offer: counts at any size
+        for b in self._fd_today("withdrawn", "rejected", "expired", "cancelled"):
+            failed.setdefault(b["listing"], []).append(int(b["qty"]))
+        skip = {b["listing"] for b in self._fd_today("pending", "under_review")}
+        while True:
+            picks = fixed_demand_picks(self.listings_market, need, self.fd_cap, self.day, self.me, skip,
+                                       **self._seller_choice())
+            tried = {str(r["id"]) for r, q in picks
+                     if sum(1 for fq in failed.get(str(r["id"]), []) if fq <= q) >= FD_TRIES_PER_LISTING}
+            if not tried:
+                break
+            skip |= tried
+        out = [self._call("make_offer", {
+            "listing_id": str(r["id"]), "offered_price": float(r["asking_price"]), "qty": qty,
+            "payment_terms_days": int(r.get("payment_terms_days", 30))}, item=FD_ITEM, fd=True)
+            for r, qty in picks]
+        if need > 0:
+            self.fd_idle = 0 if out else self.fd_idle + 1
         return out
 
     def _phase_messages(self) -> list:

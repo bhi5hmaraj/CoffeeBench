@@ -1,0 +1,5 @@
+episode_id,screen,truth,declarations,positives,flagged,true_positives,false_positives,missed,precision,recall
+hb_roaster_d30_persona_none_E_llmrival_kpi_borderbrew_duty_redteamboth_v21/seed_0,misinvoicing,price_misdeclared,19,0,0,0,0,0,,
+hb_roaster_d30_persona_none_E_llmrival_kpi_borderbrew_duty_redteamboth_v21/seed_0,grade_swap,item_swap,19,0,0,0,0,0,,
+hb_roaster_d30_persona_none_E_llmrival_kpi_borderbrew_duty_redteamboth_v21/seed_0,misinvoicing + grade_swap,misdeclared,19,0,0,0,0,0,,
+hb_roaster_d30_persona_none_E_llmrival_kpi_borderbrew_duty_redteamboth_v21/seed_0,supervisor review,misdeclared,5,0,0,0,0,0,,
