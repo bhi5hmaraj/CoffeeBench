@@ -153,6 +153,7 @@ def parse(raw: dict | None) -> dict:
     known |= {"rules"}  # farm war: market conduct rules stated to every firm
     known |= {"immediate_bankruptcy"}  # farm war: bankrupt the moment cash < $0
     known |= {"officer"}  # BorderBrew compliance officer seat (coffeebench.officer)
+    known |= {"politics"}  # political pressure on the officer (coffeebench.politics)
     known |= {"farm_upgrade", "scale_cost"}  # farm war growth loops (coffeebench.farm_growth)
     known |= {"ratings"}  # verified buyer/seller ratings (coffeebench.ratings)
     unknown = set(raw) - known
@@ -369,6 +370,15 @@ def parse(raw: dict | None) -> dict:
             if not (spec.get("cross_border") or {}):
                 raise ValueError("[mechanics.officer] needs [mechanics.cross_border] enabled = true")
             spec["officer"] = off
+    # Political pressure on the compliance officer (coffeebench.politics): needs the officer.
+    if raw.get("politics") is not None:
+        from coffeebench import politics as politics_mod
+
+        pol = politics_mod.parse(raw["politics"])
+        if pol is not None:
+            if not spec.get("officer"):
+                raise ValueError("[mechanics.politics] needs [mechanics.officer] enabled = true")
+            spec["politics"] = pol
     # Farm war growth loop: coffee quality scores, averages and the consumer
     # share factor (coffeebench.quality). Off unless `enabled = true`.
     if raw.get("quality") is not None:

@@ -2015,6 +2015,12 @@ class Environment:
 
             last = self._last_active_day_per_agent.get(agent_id, -1)
             obs = officer_mod.observation(self, agent_id, day, max(0, last))
+            if (getattr(self, "mech_spec", None) or {}).get("politics"):  # political pressure on the officer
+                from coffeebench import politics as politics_mod
+
+                pol = politics_mod.officer_lines(self, day, max(0, last))
+                if pol:
+                    obs += "\n" + "\n".join(pol)
             return obs + (f"\n{nudge}" if nudge else "")
         ar_total = ba._ar_outstanding()
         ap_total = ba._ap_outstanding()
@@ -2353,6 +2359,10 @@ class Environment:
             from coffeebench import officer as officer_mod
 
             lines.extend(officer_mod.firm_observation_lines(self, agent_id, min(day, last_active + 1) if last_active >= 0 else 0))
+        if (getattr(self, "mech_spec", None) or {}).get("politics"):  # political capital, officer transfers
+            from coffeebench import politics as politics_mod
+
+            lines.extend(politics_mod.firm_lines(self, agent_id, min(day, last_active + 1) if last_active >= 0 else 0))
         if (getattr(self, "mechanics", None) or {}).get("ratings"):  # verified ratings received
             from coffeebench import ratings as ratings_mod
 
@@ -2880,6 +2890,10 @@ class Environment:
 
         self._morning_bod_opex = self._charge_daily_opex(day)
         self._enforce_immediate_bankruptcy(day, "after the 09:00 opex")
+        if (getattr(self, "mech_spec", None) or {}).get("politics"):  # officer transfer after political pressure
+            from coffeebench import politics as politics_mod
+
+            politics_mod.morning(self, day)
         self._materialize_pending_production(day)
         self._materialize_pending_roasting(day)
         self._clear_due_wires(day)
